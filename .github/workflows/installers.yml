@@ -1,6 +1,9 @@
 # Builds the installers with cargo-packager on GitHub's runners (only used when the repository is
 # mirrored to GitHub). The same commands work by hand: see packaging/README.md.
 name: installers
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
   push:
@@ -47,3 +50,16 @@ jobs:
         with:
           name: macos
           path: dist/packager/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/**/*
