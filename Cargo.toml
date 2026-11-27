@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = ["crates/ide-core", "crates/ide-syntax", "crates/ide-actions", "crates/ide-transport", "crates/ide-lsp", "crates/ide-bsp", "crates/ide-psp", "crates/ide-dap", "crates/ide-agent", "crates/ide-mcp", "crates/ide-git", "crates/ide-openui", "crates/ide-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+dirs = "5"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "net", "time", "fs", "io-std"] }
+tracing = "0.1"
+ropey = "1.6"
+gpui = "0.2.2"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+ide-core = { path = "crates/ide-core" }
+ide-syntax = { path = "crates/ide-syntax" }
+ide-actions = { path = "crates/ide-actions" }
+ide-transport = { path = "crates/ide-transport" }
+ide-lsp = { path = "crates/ide-lsp" }
+ide-bsp = { path = "crates/ide-bsp" }
+ide-psp = { path = "crates/ide-psp" }
+ide-dap = { path = "crates/ide-dap" }
+lsp-types = "0.97"
+time = { version = "0.3", default-features = false, features = ["std", "local-offset", "macros"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
+similar = "2"
+base64 = "0.22"
+ide-agent = { path = "crates/ide-agent" }
+ide-mcp = { path = "crates/ide-mcp" }
+ide-git = { path = "crates/ide-git" }
+ide-openui = { path = "crates/ide-openui" }
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+url = "2"
+
+# xattr 0.2.3 (a dependency of gpui) uses libc::ENOATTR, which current libc no longer defines on Linux.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }

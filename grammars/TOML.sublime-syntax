@@ -1,0 +1,236 @@
+%YAML 1.2
+---
+# TOML 1.0 syntax for Falcon Editor (bundled; a file with the same extension in your grammars folder
+# overrides it).
+name: TOML
+file_extensions:
+  - toml
+  - actions
+  - Cargo.lock
+  - Pipfile
+  - poetry.lock
+scope: source.toml
+
+variables:
+  boolean: '\b(?:true|false)\b'
+  datetime: '\b\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b'
+  number: '[+-]?(?:0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|(?:inf|nan)\b|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?)'
+  bare_key: '[A-Za-z0-9_-]+'
+
+contexts:
+  main:
+    - include: comments
+    - match: '^\s*(\[\[)'
+      captures:
+        1: punctuation.definition.table.array.begin.toml
+      push: array_table_header
+    - match: '^\s*(\[)'
+      captures:
+        1: punctuation.definition.table.begin.toml
+      push: table_header
+    - match: '(?=[A-Za-z0-9_"''-])'
+      push: key_value
+
+  comments:
+    - match: '#.*$'
+      scope: comment.line.number-sign.toml
+
+  # ---- [table] and [[array of tables]] headers ------------------------------------------------
+  table_header:
+    - meta_scope: meta.table.toml
+    - meta_content_scope: entity.name.section.toml markup.heading.toml
+    - match: '\]'
+      scope: punctuation.definition.table.end.toml
+      pop: true
+    - match: '\.'
+      scope: punctuation.separator.table.toml
+    - include: quoted_keys
+    - match: '\n'
+      pop: true
+
+  array_table_header:
+    - meta_scope: meta.table.array.toml
+    - meta_content_scope: entity.name.section.toml markup.heading.toml
+    - match: '\]\]'
+      scope: punctuation.definition.table.array.end.toml
+      pop: true
+    - match: '\.'
+      scope: punctuation.separator.table.toml
+    - include: quoted_keys
+    - match: '\n'
+      pop: true
+
+  # ---- keys -------------------------------------------------------------------------------------
+  key_value:
+    - match: '{{bare_key}}'
+      scope: variable.other.key.toml
+    - match: '\.'
+      scope: punctuation.separator.key.toml
+    - include: quoted_keys
+    - match: '='
+      scope: keyword.operator.assignment.toml
+      set: value
+    - match: '\n'
+      pop: true
+
+  quoted_keys:
+    - match: '"'
+      scope: punctuation.definition.string.begin.toml
+      push: quoted_key_double
+    - match: "'"
+      scope: punctuation.definition.string.begin.toml
+      push: quoted_key_single
+
+  quoted_key_double:
+    - meta_scope: variable.other.key.toml string.quoted.double.toml
+    - match: '\\.'
+      scope: constant.character.escape.toml
+    - match: '"'
+      scope: punctuation.definition.string.end.toml
+      pop: true
+    - match: '\n'
+      pop: true
+
+  quoted_key_single:
+    - meta_scope: variable.other.key.toml string.quoted.single.toml
+    - match: "'"
+      scope: punctuation.definition.string.end.toml
+      pop: true
+    - match: '\n'
+      pop: true
+
+  # ---- values after `=` (one value, then back to the line level) ---------------------------------
+  value:
+    - match: '[ \t]+'
+    - match: '"""'
+      scope: string.quoted.triple.double.toml punctuation.definition.string.begin.toml
+      set: multiline_basic_string
+    - match: "'''"
+      scope: string.quoted.triple.single.toml punctuation.definition.string.begin.toml
+      set: multiline_literal_string
+    - match: '"'
+      scope: string.quoted.double.toml punctuation.definition.string.begin.toml
+      set: basic_string
+    - match: "'"
+      scope: string.quoted.single.toml punctuation.definition.string.begin.toml
+      set: literal_string
+    - match: '\['
+      scope: punctuation.definition.array.begin.toml
+      set: array
+    - match: '\{'
+      scope: punctuation.definition.table.inline.begin.toml
+      set: inline_table
+    - match: '{{boolean}}'
+      scope: constant.language.boolean.toml
+      pop: true
+    - match: '{{datetime}}'
+      scope: constant.other.datetime.toml
+      pop: true
+    - match: '{{number}}'
+      scope: constant.numeric.toml
+      pop: true
+    # Anything else (including `,` or `}` right after a missing value): leave the value context.
+    - match: '(?=\S)'
+      pop: true
+    - match: '\n'
+      pop: true
+
+  # ---- strings ------------------------------------------------------------------------------------
+  basic_string:
+    - meta_scope: string.quoted.double.toml
+    - match: '\\(?:[btnfr"\\]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})'
+      scope: constant.character.escape.toml
+    - match: '\\.'
+      scope: invalid.illegal.escape.toml
+    - match: '"'
+      scope: punctuation.definition.string.end.toml
+      pop: true
+    - match: '\n'
+      pop: true
+
+  literal_string:
+    - meta_scope: string.quoted.single.toml
+    - match: "'"
+      scope: punctuation.definition.string.end.toml
+      pop: true
+    - match: '\n'
+      pop: true
+
+  multiline_basic_string:
+    - meta_scope: string.quoted.triple.double.toml
+    - match: '\\(?:[btnfr"\\]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})'
+      scope: constant.character.escape.toml
+    - match: '\\\s*$'
+      scope: constant.character.escape.toml
+    - match: '\\.'
+      scope: invalid.illegal.escape.toml
+    - match: '"""'
+      scope: punctuation.definition.string.end.toml
+      pop: true
+
+  multiline_literal_string:
+    - meta_scope: string.quoted.triple.single.toml
+    - match: "'''"
+      scope: punctuation.definition.string.end.toml
+      pop: true
+
+  # ---- arrays (may span lines) --------------------------------------------------------------------
+  array:
+    - meta_scope: meta.array.toml
+    - include: comments
+    - match: ','
+      scope: punctuation.separator.array.toml
+    - match: '\]'
+      scope: punctuation.definition.array.end.toml
+      pop: true
+    - match: '"""'
+      scope: string.quoted.triple.double.toml punctuation.definition.string.begin.toml
+      push: multiline_basic_string
+    - match: "'''"
+      scope: string.quoted.triple.single.toml punctuation.definition.string.begin.toml
+      push: multiline_literal_string
+    - match: '"'
+      scope: string.quoted.double.toml punctuation.definition.string.begin.toml
+      push: basic_string
+    - match: "'"
+      scope: string.quoted.single.toml punctuation.definition.string.begin.toml
+      push: literal_string
+    - match: '\['
+      scope: punctuation.definition.array.begin.toml
+      push: array
+    - match: '\{'
+      scope: punctuation.definition.table.inline.begin.toml
+      push: inline_table
+    - match: '{{boolean}}'
+      scope: constant.language.boolean.toml
+    - match: '{{datetime}}'
+      scope: constant.other.datetime.toml
+    - match: '{{number}}'
+      scope: constant.numeric.toml
+
+  # ---- inline tables ------------------------------------------------------------------------------
+  inline_table:
+    - meta_scope: meta.table.inline.toml
+    - match: '\}'
+      scope: punctuation.definition.table.inline.end.toml
+      pop: true
+    - match: ','
+      scope: punctuation.separator.table.inline.toml
+    - match: '(?=[A-Za-z0-9_"''-])'
+      push: inline_key
+    - match: '\n'
+      pop: true
+
+  inline_key:
+    - match: '{{bare_key}}'
+      scope: variable.other.key.toml
+    - match: '\.'
+      scope: punctuation.separator.key.toml
+    - include: quoted_keys
+    - match: '='
+      scope: keyword.operator.assignment.toml
+      set: value
+    - match: '(?=[,}])'
+      pop: true
+    - match: '\n'
+      pop: true

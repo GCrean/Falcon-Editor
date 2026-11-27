@@ -1,0 +1,17 @@
+[package]
+name = "ide-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ide-core.workspace = true
+ide-transport.workspace = true
+reqwest.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

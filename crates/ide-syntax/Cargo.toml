@@ -1,0 +1,9 @@
+[package]
+name = "ide-syntax"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ide-core.workspace = true
+syntect.workspace = true
+tracing.workspace = true

@@ -1,0 +1,53 @@
+# Installer configuration for cargo-packager (https://github.com/crabnebula-dev/cargo-packager).
+# Build the installers of this system with packaging\build.ps1 (Windows) or packaging/build.sh (Linux, macOS),
+# or by hand:  cargo packager --release --formats <nsis,wix | deb,appimage | dmg,app>
+name = "falcon-editor"
+product-name = "Falcon Editor"
+version = "0.1.0"
+identifier = "com.thunderlightsoftware.falconeditor"
+publisher = "Thunderlight Software"
+authors = ["Gary Crean"]
+copyright = "Copyright (C) 2026 Thunderlight Software"
+description = "Falcon Editor, a code editor with language servers, a debugger and a local coding agent"
+long-description = "Syntax highlighting from TextMate-style grammars, per-file-type actions, LSP and DAP clients, a local LLM coding agent and an embedded MCP server. Programmed by Gary Crean."
+category = "DeveloperTool"
+
+before-packaging-command = "cargo build --release -p ide-app"
+out-dir = "dist/packager"
+binaries-dir = "target/release"
+binaries = [{ path = "Falcon-Editor", main = true }]
+
+# The application icon: .ico for Windows, .icns for macOS, the PNGs for Linux.
+icons = [
+    "assets/icon/icon.ico",
+    "assets/icon/icon.icns",
+    "assets/icon/icon-32.png",
+    "assets/icon/icon-48.png",
+    "assets/icon/icon-64.png",
+    "assets/icon/icon-128.png",
+    "assets/icon/icon-256.png",
+    "assets/icon/icon-512.png",
+]
+
+# Installed with the program. The program looks for these next to itself (Windows), in
+# Contents/Resources (macOS app bundle) and in usr/lib/Falcon-Editor (deb, AppImage); see
+# ide_core::settings::bundled_dirs. Folders of the same name in ~/.falcon-editor win.
+resources = [
+    { src = "grammars", target = "grammars" },
+    { src = "icons", target = "icons" },
+    { src = "themes", target = "themes" },
+    { src = "actions", target = "actions" },
+]
+
+[nsis]
+installer-icon = "assets/icon/icon.ico"
+installer-mode = "perMachine"
+languages = ["English"]
+compression = "lzma"
+
+[deb]
+section = "devel"
+depends = ["libc6", "libssl3 | libssl1.1", "libfontconfig1", "libxkbcommon0", "libxkbcommon-x11-0", "libwayland-client0", "libx11-xcb1", "libxcb1", "libvulkan1", "libgtk-3-0", "libwebkit2gtk-4.1-0"]
+
+[macos]
+minimum-system-version = "11.0"

@@ -1,0 +1,121 @@
+%YAML 1.2
+---
+name: EMS
+file_extensions:
+  - ems
+scope: source.ems
+
+contexts:
+  main:
+    - include: comments
+    - include: root
+    - include: string
+    - include: keywords
+    - include: modifier
+    - include: declare
+    - include: functions
+    - include: numbers
+    - include: operators
+    - include: consts
+    - include: variable
+
+  comments:
+    - match: '/\*\*'
+      scope: punctuation.definition.comment.begin.ems
+      push: block-doc-comment
+    - match: '/\*'
+      scope: punctuation.definition.comment.begin.ems
+      push: block-comment
+    - match: '//'
+      scope: punctuation.definition.comment.ems
+      push: line-comment
+
+  block-doc-comment:
+    - meta_scope: comment.block.documentation.ems
+    - match: '\b(TODO|FIXME|NOTE)\b'
+      scope: comment.keyword.todo.ems
+    - match: '\*/'
+      scope: punctuation.definition.comment.end.ems
+      pop: true
+
+  block-comment:
+    - meta_scope: comment.block.ems
+    - match: '\b(TODO|FIXME|NOTE)\b'
+      scope: comment.keyword.todo.ems
+    - match: '\*/'
+      scope: punctuation.definition.comment.end.ems
+      pop: true
+
+  line-comment:
+    - meta_scope: comment.line.double-slash.ems
+    - match: '\b(TODO|FIXME|NOTE)\b'
+      scope: comment.keyword.todo.ems
+    - match: '\n'
+      pop: true
+
+  root:
+    - match: '\b(include|import)\b'
+      scope: keyword.other.import.ems
+
+  declare:
+    - match: '\b([_a-zA-Z]\w*)\s+([_a-zA-Z]\w*)\s*(?=\()'
+      captures:
+        1: entity.name.type.ems
+        2: entity.name.function.ems
+    - match: '\b([_a-zA-Z]\w*)\s+([_a-zA-Z]\w*)\b'
+      captures:
+        1: entity.name.type.ems
+        2: variable.other.declaration.ems
+
+  functions:
+    - match: '([_$a-zA-Z][$w]*)\.([_$a-zA-Z][$w]*)\s*(?=\()'
+      captures:
+        1: variable.other.object.ems
+        2: entity.name.function.ems
+    - match: '([_$a-zA-Z][$w]*)\s*(?=\()'
+      scope: entity.name.function.ems
+
+  keywords:
+    - match: '\b(if|for|new|else|case|goto|class|while|abort|break|return|switch|assert|default|continue)\b'
+      scope: keyword.control.ems
+
+  modifier:
+    - match: '\b(const|static)\b'
+      scope: storage.modifier.ems
+
+  string:
+    - match: '"'
+      scope: punctuation.definition.string.begin.ems
+      push: double-quoted-string
+
+  double-quoted-string:
+    - meta_scope: string.quoted.double.ems
+    - match: '\\.'
+      scope: constant.character.escape.ems
+    - match: '"'
+      scope: punctuation.definition.string.end.ems
+      pop: true
+
+  numbers:
+    - match: '\b0[xX][0-9a-fA-F]+([uUlL]{0,3})\b'
+      scope: constant.numeric.hexadecimal.ems
+    - match: '\b0[bB][01]+([uUlL]{0,3})\b'
+      scope: constant.numeric.binary.ems
+    - match: '\b0[0-7]+([uUlL]{0,3})\b'
+      scope: constant.numeric.octal.ems
+    - match: '(?<![\w.])(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fFdDlL]?\b'
+      scope: constant.numeric.float.ems
+    - match: '\b[0-9]+(?:[eE][+-]?[0-9]+)?([uUlL]{0,3})\b'
+      scope: constant.numeric.decimal.ems
+
+  operators:
+    - match: '(!=|<=|>=|==|<|>|=|\+|-|/|\\*)'
+      scope: keyword.operator.ems
+
+  consts:
+    - match: '\b(MB_ICONSTOP|MB_ICONQUESTION|MB_ICONWARNING|MB_ICONINFORMATION|MB_YESNO|MB_OK|MB_ABORTRETRYIGNORE|MB_RETRYCANCEL|MB_OKCANCEL|MB_YESNOCANCEL)\b'
+      scope: support.variable.builtin.ems
+
+  variable:
+    - match: '\b[_A-Za-z][_A-Za-z0-9]*\b'
+      scope: variable.other.ems

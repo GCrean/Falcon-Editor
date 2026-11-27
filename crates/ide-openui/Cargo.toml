@@ -1,0 +1,6 @@
+[package]
+name = "ide-openui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
