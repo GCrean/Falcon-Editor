@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/ide-core", "crates/ide-syntax", "crates/ide-actions", "crates/ide-transport", "crates/ide-lsp", "crates/ide-bsp", "crates/ide-psp", "crates/ide-dap", "crates/ide-agent", "crates/ide-mcp", "crates/ide-git", "crates/ide-openui", "crates/ide-app"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 

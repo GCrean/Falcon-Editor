@@ -52,6 +52,7 @@ pub fn lsp_config(def: &ServerDef<LspSpec>) -> LspServerConfig {
         root_markers: s.root_markers.clone(),
         env: s.env.clone(),
         port: s.port,
+        init_options: s.init_options.clone(),
     }
 }
 
@@ -148,10 +149,24 @@ pub struct NewServer {
     pub extra: String,
     /// Language servers: files that mark a project's root.
     pub root_markers: Vec<String>,
+    /// Language servers: a JSON object for the server's `initializationOptions` (empty for none).
+    pub init_options: String,
     /// Connect over TCP to this port instead of using stdio (the command may then be empty).
     pub port: Option<u16>,
     /// Preview servers: the editor renders the files itself, no program is needed.
     pub internal: bool,
+}
+
+/// Initialization options are empty or one JSON object.
+pub fn check_init_options(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) if v.is_object() => Ok(()),
+        Ok(_) => Err("The initialization options must be a JSON object, e.g. {\"semanticTokens\": true}.".into()),
+        Err(e) => Err(format!("The initialization options are not valid JSON: {e}")),
+    }
 }
 
 /// Define a new server or adapter: its table goes into the action file of its file type (a new file when the
@@ -166,6 +181,9 @@ pub fn add_server(cx: &mut App, kind: Kind, new: NewServer) -> Result<String, St
     }
     if new.port == Some(0) {
         return Err("The TCP port must be between 1 and 65535.".into());
+    }
+    if kind == Kind::Lsp {
+        check_init_options(&new.init_options)?;
     }
     let dir = SettingsStore::get(cx).actions_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -192,7 +210,7 @@ pub fn add_server(cx: &mut App, kind: Kind, new: NewServer) -> Result<String, St
     };
     let extra = new.extra.trim().to_string();
     let value = match kind {
-        Kind::Lsp => toml::Value::try_from(LspSpec { name: name.clone(), command: new.command.clone(), args: new.args, language_id: if extra.is_empty() { extensions[0].clone() } else { extra }, root_markers: new.root_markers.clone(), port: new.port, ..Default::default() }),
+        Kind::Lsp => toml::Value::try_from(LspSpec { name: name.clone(), command: new.command.clone(), args: new.args, language_id: if extra.is_empty() { extensions[0].clone() } else { extra }, root_markers: new.root_markers.clone(), port: new.port, init_options: new.init_options.trim().to_string(), ..Default::default() }),
         Kind::Dap => toml::Value::try_from(DapSpec { name: name.clone(), command: new.command.clone(), args: new.args, adapter_type: extra, port: new.port, ..Default::default() }),
         Kind::Bsp => toml::Value::try_from(BspSpec { name: name.clone(), command: new.command.clone(), args: new.args, root_markers: extra.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect(), port: new.port, ..Default::default() }),
         Kind::Psp => {
@@ -232,7 +250,7 @@ struct DapTable<'a> {
 }
 
 fn lsp_spec(c: &LspServerConfig) -> LspSpec {
-    LspSpec { name: c.name.clone(), enabled: c.enabled, command: c.command.clone(), args: c.args.clone(), language_id: c.language_id.clone(), root_markers: c.root_markers.clone(), env: c.env.clone(), port: c.port }
+    LspSpec { name: c.name.clone(), enabled: c.enabled, command: c.command.clone(), args: c.args.clone(), language_id: c.language_id.clone(), root_markers: c.root_markers.clone(), env: c.env.clone(), port: c.port, init_options: c.init_options.clone() }
 }
 
 fn dap_spec(c: &DapAdapterConfig) -> DapSpec {

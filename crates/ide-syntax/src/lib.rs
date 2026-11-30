@@ -5,6 +5,7 @@
 //! legacy `.tmLanguage` grammars; those are reported in [`GrammarSet::issues`] instead of ignored.
 mod document;
 mod print;
+mod semantic;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use syntect::parsing::{SyntaxDefinition, SyntaxReference, SyntaxSet, SyntaxSetBu
 
 pub use document::{DocumentHighlights, Span};
 pub use print::highlighted_html;
+pub use semantic::{token_style, TokenStyle};
 
 pub const DEFAULT_THEME: &str = "base16-ocean.dark";
 

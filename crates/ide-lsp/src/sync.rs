@@ -72,6 +72,11 @@ impl DocumentSync {
         self.texts.insert(key.to_string(), text.to_string())
     }
 
+    /// Number of lines of the text the server has for `key`.
+    pub fn line_count(&self, key: &str) -> Option<usize> {
+        self.texts.get(key).map(|t| t.split('\n').count())
+    }
+
     pub fn clear(&mut self) {
         self.texts.clear();
         self.versions.clear();

@@ -154,7 +154,7 @@ impl Workspace {
                 act("Exit", &k("Q"), Quit),
             ],
             MenuKind::Edit => {
-                vec![
+                let mut items = vec![
                     act("Undo", &k("Z"), Undo),
                     act("Redo", &if cfg!(target_os = "macos") { k("Shift+Z") } else { k("Y") }, Redo),
                     sep(),
@@ -164,6 +164,21 @@ impl Workspace {
                     sep(),
                     act("Select All", &k("A"), SelectAll),
                     sep(),
+                ];
+                // Only while a language server runs for this file, and only what it can do.
+                if let Some((document, selection)) = self.format_support(cx) {
+                    let before = items.len();
+                    if document {
+                        items.push(act("Format Document", "Shift+Alt+F", FormatDocument));
+                    }
+                    if selection {
+                        items.push(act("Format Selection", &k("Shift+Alt+F"), FormatSelection));
+                    }
+                    if items.len() > before {
+                        items.push(sep());
+                    }
+                }
+                items.extend([
                     act("Find...", &k("F"), Find),
                     act("Find and Replace...", &k("H"), FindReplace),
                     act("Find Next", "F3", FindNext),
@@ -171,7 +186,8 @@ impl Workspace {
                     sep(),
                     act("Find in Files...", &k("Shift+F"), FindInFiles),
                     act("Replace in Files...", &k("Shift+H"), ReplaceInFiles),
-                ]
+                ]);
+                items
             }
             MenuKind::Git => {
                 let g = |label: &str, cmd: GitCmd| MenuItem { label: label.to_string(), shortcut: String::new(), cmd: Some(MenuCmd::Git(cmd)), enabled: true, checked: false };

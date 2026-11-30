@@ -1215,7 +1215,7 @@ impl Workspace {
         let (text, version) = (ed.buffer.text(), ed.buffer.version());
         self.synced.insert(editor.entity_id(), version);
         let preview_text = text.clone();
-        self.lsp.update(cx, |h, _| h.update_document(&path, text));
+        self.lsp.update(cx, |h, cx| h.update_document(&path, text, cx));
         self.psp.update(cx, |h, cx| h.update_document(&path, preview_text, cx));
     }
 
@@ -1229,7 +1229,7 @@ impl Workspace {
         match self.lsp_paths.get(&id).cloned() {
             Some(old) if old == path => {
                 self.synced.insert(id, editor.read(cx).buffer.version());
-                self.lsp.update(cx, |h, _| h.save_document(&path, text));
+                self.lsp.update(cx, |h, cx| h.save_document(&path, text, cx));
             }
             old => {
                 if let Some(old) = old {
@@ -1242,7 +1242,7 @@ impl Workspace {
         self.refresh_git(cx);
     }
 
-    /// Push diagnostics, breakpoints and the execution marker into the editors.
+    /// Push diagnostics, breakpoints, the execution marker, fold ranges and colour swatches into the editors.
     fn decorate_editors(&mut self, cx: &mut Context<Self>) {
         let exec = self.debug.read(cx).exec_location();
         let updates: Vec<_> = self
@@ -1264,11 +1264,27 @@ impl Workspace {
                     ),
                     None => (Vec::new(), BTreeSet::new(), None),
                 };
-                (e, diags, bps, exec_line)
+                let (fold_rev, folds, colors, semantic) = path
+                    .as_ref()
+                    .map(|p| {
+                        let hub = self.lsp.read(cx);
+                        (
+                            hub.fold_rev.get(p).copied().unwrap_or(0),
+                            hub.folds.get(p).cloned().unwrap_or_default(),
+                            hub.colors.get(p).cloned().unwrap_or_default(),
+                            hub.semantic.get(p).cloned(),
+                        )
+                    })
+                    .unwrap_or_default();
+                (e, diags, bps, exec_line, fold_rev, folds, colors, semantic)
             })
             .collect();
-        for (editor, diags, bps, exec_line) in updates {
+        for (editor, diags, bps, exec_line, fold_rev, folds, colors, semantic) in updates {
             editor.update(cx, |ed, cx| {
+                let (sem_rev, sem) = semantic.map_or((0, None), |(rev, t)| (rev, Some(t)));
+                ed.set_semantic_tokens(sem_rev, sem, cx);
+                ed.set_fold_ranges(fold_rev, &folds, cx);
+                ed.set_colors(colors, cx);
                 ed.set_diagnostics(diags, cx);
                 ed.set_breakpoints(bps, cx);
                 ed.set_exec_line(exec_line, cx);
@@ -1380,6 +1396,18 @@ impl Workspace {
             self.unavailable("Language features", "no enabled language server is installed (Settings > Language Servers)", cx);
         }
         ok
+    }
+
+    /// A language server is running for the active file (language features are only offered then).
+    fn lsp_running_for_active(&self, cx: &App) -> bool {
+        self.active_path(cx).is_some_and(|p| self.lsp.read(cx).client_for(&p).is_some())
+    }
+
+    /// What the language server running for the active file can format (whole document, selection); `None` when
+    /// no server runs for it, so the Format commands are not offered.
+    fn format_support(&self, cx: &App) -> Option<(bool, bool)> {
+        let path = self.active_path(cx)?;
+        self.lsp.read(cx).format_support(&path)
     }
 
     /// Path of the file in the active tab (none for untitled buffers and the settings tab).
@@ -2650,6 +2678,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GotoImplementation, w, cx| this.goto_nav(NavKind::Implementation, w, cx)))
             .on_action(cx.listener(|this, _: &FindReferences, w, cx| this.goto_nav(NavKind::References, w, cx)))
             .on_action(cx.listener(|this, _: &RenameSymbol, w, cx| this.rename_symbol(w, cx)))
+            .on_action(cx.listener(|this, _: &FormatDocument, _, cx| this.format_active(false, cx)))
+            .on_action(cx.listener(|this, _: &FormatSelection, _, cx| this.format_active(true, cx)))
             .on_action(cx.listener(|this, _: &Print, w, cx| this.print_active(w, cx)))
             .on_action(cx.listener(|this, _: &TriggerCompletion, w, cx| this.trigger_completion(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleBreakpoint, _, cx| this.toggle_breakpoint_here(cx)))

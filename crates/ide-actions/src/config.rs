@@ -31,11 +31,15 @@ pub struct LspSpec {
     pub env: BTreeMap<String, String>,
     /// Connect to `127.0.0.1:<port>` instead of using stdio.
     pub port: Option<u16>,
+    /// A JSON object handed to the server as its `initializationOptions` (and as the answer to its
+    /// `workspace/configuration` requests), e.g. `'{"semanticTokens": true}'`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub init_options: String,
 }
 
 impl Default for LspSpec {
     fn default() -> Self {
-        Self { name: String::new(), enabled: true, command: String::new(), args: Vec::new(), language_id: String::new(), root_markers: Vec::new(), env: BTreeMap::new(), port: None }
+        Self { name: String::new(), enabled: true, command: String::new(), args: Vec::new(), language_id: String::new(), root_markers: Vec::new(), env: BTreeMap::new(), port: None, init_options: String::new() }
     }
 }
 
@@ -534,6 +538,22 @@ command='two'
         assert!(psp.iter().any(|d| d.spec.port == Some(7001)) && psp.iter().any(|d| d.spec.pipe == "/tmp/psp.sock"));
         assert_eq!((psp[0].spec.name.as_str(), psp[0].spec.args.clone(), psp[0].spec.format.as_str()), ("dsl-preview", vec!["--stdio".to_string()], "SVG"));
         assert!(psp[0].extensions.iter().any(|e| e == "dsx"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lsp_init_options_are_read_and_written_back() {
+        let dir = temp("initopts");
+        std::fs::write(dir.join("Go.actions"), "extensions=['go']\n[lsp]\nname='gopls'\ncommand='gopls'\ninit_options='{\"semanticTokens\": true}'\n").unwrap();
+        std::fs::write(dir.join("Plain.actions"), "extensions=['pl']\n[lsp]\ncommand='pls'\n").unwrap();
+        let set = ActionSet::load(&dir);
+        let lsp = set.lsp_servers();
+        assert_eq!(lsp.iter().find(|d| d.spec.name == "gopls").unwrap().spec.init_options, "{\"semanticTokens\": true}");
+        assert_eq!(lsp.iter().find(|d| d.spec.command == "pls").unwrap().spec.init_options, "");
+        // Written back as a table, the option survives; an empty one is not written at all.
+        let written = toml::to_string(&LspSpec { command: "x".into(), init_options: "{\"a\":1}".into(), ..Default::default() }).unwrap();
+        assert!(written.contains("init_options"), "{written}");
+        assert!(!toml::to_string(&LspSpec { command: "x".into(), ..Default::default() }).unwrap().contains("init_options"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

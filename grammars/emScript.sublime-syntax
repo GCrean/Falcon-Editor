@@ -1,121 +1,176 @@
 %YAML 1.2
 ---
-name: EMS
+# Sublime Text / TextMate-compatible syntax for emScript.
+# Derived from the lexer and parser of the C++ engine (Research/cpp/emLexer.cpp, emParser.cpp):
+#   - keywords: if for new else true case goto class while abort break false import return
+#     switch assert static default continue const include   (+ __LINE__ / __FILE__)
+#   - types int long double bool string void are ordinary class-table names, not keywords
+#   - numbers: 123  123L  1.5  0x1F (no exponent)
+#   - strings: "..." with \n \r \b \f \t \\ \" and backslash-newline
+#   - comments: // and /* */ ; signature blocks <!-- base64 -->
+#   - `#ifdef`, `#note`, ... lines are preprocessor-style directives (used by newer scripts)
+name: emScript
 file_extensions:
   - ems
-scope: source.ems
+  - inc
+scope: source.emscript
+
+variables:
+  ident: '[A-Za-z_][A-Za-z0-9_]*'
+  builtin_type: '\b(?:int|long|double|bool|string|void)\b'
 
 contexts:
   main:
     - include: comments
-    - include: root
-    - include: string
-    - include: keywords
-    - include: modifier
-    - include: declare
-    - include: functions
+    - include: signature
+    - include: directive
+    - include: strings
     - include: numbers
+    - include: declarations
+    - include: keywords
+    - include: constants
+    - include: calls
     - include: operators
-    - include: consts
-    - include: variable
+    - include: punctuation
 
   comments:
-    - match: '/\*\*'
-      scope: punctuation.definition.comment.begin.ems
-      push: block-doc-comment
     - match: '/\*'
-      scope: punctuation.definition.comment.begin.ems
-      push: block-comment
+      scope: punctuation.definition.comment.begin.emscript
+      push:
+        - meta_include_prototype: false
+        - meta_scope: comment.block.emscript
+        - match: '\*/'
+          scope: punctuation.definition.comment.end.emscript
+          pop: true
     - match: '//'
-      scope: punctuation.definition.comment.ems
-      push: line-comment
+      scope: punctuation.definition.comment.emscript
+      push:
+        - meta_include_prototype: false
+        - meta_scope: comment.line.double-slash.emscript
+        - match: '$\n?'
+          pop: true
 
-  block-doc-comment:
-    - meta_scope: comment.block.documentation.ems
-    - match: '\b(TODO|FIXME|NOTE)\b'
-      scope: comment.keyword.todo.ems
-    - match: '\*/'
-      scope: punctuation.definition.comment.end.ems
-      pop: true
+  # <!-- base64 code signature --> : skipped by the compiler (verified at load time)
+  signature:
+    - match: '<!'
+      scope: punctuation.definition.comment.begin.emscript
+      push:
+        - meta_include_prototype: false
+        - meta_scope: comment.block.signature.emscript
+        - match: '->'
+          scope: punctuation.definition.comment.end.emscript
+          pop: true
 
-  block-comment:
-    - meta_scope: comment.block.ems
-    - match: '\b(TODO|FIXME|NOTE)\b'
-      scope: comment.keyword.todo.ems
-    - match: '\*/'
-      scope: punctuation.definition.comment.end.ems
-      pop: true
-
-  line-comment:
-    - meta_scope: comment.line.double-slash.ems
-    - match: '\b(TODO|FIXME|NOTE)\b'
-      scope: comment.keyword.todo.ems
-    - match: '\n'
-      pop: true
-
-  root:
-    - match: '\b(include|import)\b'
-      scope: keyword.other.import.ems
-
-  declare:
-    - match: '\b([_a-zA-Z]\w*)\s+([_a-zA-Z]\w*)\s*(?=\()'
+  # A `#` first on its line: the rest of the line is a directive.
+  directive:
+    - match: '^\s*(#)\s*({{ident}})?'
       captures:
-        1: entity.name.type.ems
-        2: entity.name.function.ems
-    - match: '\b([_a-zA-Z]\w*)\s+([_a-zA-Z]\w*)\b'
-      captures:
-        1: entity.name.type.ems
-        2: variable.other.declaration.ems
+        1: punctuation.definition.preprocessor.emscript
+        2: keyword.control.preprocessor.emscript
+      push:
+        - meta_include_prototype: false
+        - meta_scope: meta.preprocessor.emscript
+        - include: strings
+        - match: '//.*$'
+          scope: comment.line.double-slash.emscript
+        - match: '$\n?'
+          pop: true
 
-  functions:
-    - match: '([_$a-zA-Z][$w]*)\.([_$a-zA-Z][$w]*)\s*(?=\()'
-      captures:
-        1: variable.other.object.ems
-        2: entity.name.function.ems
-    - match: '([_$a-zA-Z][$w]*)\s*(?=\()'
-      scope: entity.name.function.ems
-
-  keywords:
-    - match: '\b(if|for|new|else|case|goto|class|while|abort|break|return|switch|assert|default|continue)\b'
-      scope: keyword.control.ems
-
-  modifier:
-    - match: '\b(const|static)\b'
-      scope: storage.modifier.ems
-
-  string:
+  strings:
     - match: '"'
-      scope: punctuation.definition.string.begin.ems
-      push: double-quoted-string
-
-  double-quoted-string:
-    - meta_scope: string.quoted.double.ems
-    - match: '\\.'
-      scope: constant.character.escape.ems
-    - match: '"'
-      scope: punctuation.definition.string.end.ems
-      pop: true
+      scope: punctuation.definition.string.begin.emscript
+      push:
+        - meta_include_prototype: false
+        - meta_scope: string.quoted.double.emscript
+        - match: '\\[nrbft\\"]|\\$'
+          scope: constant.character.escape.emscript
+        - match: '\\.'
+          scope: invalid.illegal.unknown-escape.emscript
+        - match: '"'
+          scope: punctuation.definition.string.end.emscript
+          pop: true
+        # a raw newline ends the string (the compiler reports "unterminated string")
+        - match: '$'
+          scope: invalid.illegal.unterminated-string.emscript
+          pop: true
 
   numbers:
-    - match: '\b0[xX][0-9a-fA-F]+([uUlL]{0,3})\b'
-      scope: constant.numeric.hexadecimal.ems
-    - match: '\b0[bB][01]+([uUlL]{0,3})\b'
-      scope: constant.numeric.binary.ems
-    - match: '\b0[0-7]+([uUlL]{0,3})\b'
-      scope: constant.numeric.octal.ems
-    - match: '(?<![\w.])(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fFdDlL]?\b'
-      scope: constant.numeric.float.ems
-    - match: '\b[0-9]+(?:[eE][+-]?[0-9]+)?([uUlL]{0,3})\b'
-      scope: constant.numeric.decimal.ems
+    - match: '\b0[xX][0-9A-Fa-f]*[lL]?\b'
+      scope: constant.numeric.integer.hexadecimal.emscript
+    - match: '\b[0-9]+\.[0-9]*'
+      scope: constant.numeric.float.emscript
+    - match: '\b[0-9]+[lL]\b'
+      scope: constant.numeric.integer.long.emscript
+    - match: '\b[0-9]+\b'
+      scope: constant.numeric.integer.decimal.emscript
+
+  declarations:
+    # class Name
+    - match: '\b(class)\s+({{ident}})'
+      captures:
+        1: storage.type.class.emscript
+        2: entity.name.class.emscript
+    # [static] type name(   -> function definition or native declaration
+    - match: '\b(?:(static)\s+)?(?!(?:return|else|case|goto|new|assert|abort|include|import|const|class)\b)({{builtin_type}}|{{ident}})((?:\s*\[\s*\])*)\s+({{ident}})\s*(?=\()'
+      captures:
+        1: storage.modifier.emscript
+        2: storage.type.emscript
+        4: entity.name.function.emscript
+      scope: meta.function.emscript
+
+  keywords:
+    - match: '\b(?:if|else|for|while|switch|case|default|break|continue|return|goto)\b'
+      scope: keyword.control.emscript
+    - match: '\b(?:assert|abort)\b'
+      scope: keyword.control.exception.emscript
+    - match: '\b(?:include|import)\b'
+      scope: keyword.control.import.emscript
+    - match: '\bnew\b'
+      scope: keyword.operator.new.emscript
+    - match: '\b(?:static|const)\b'
+      scope: storage.modifier.emscript
+    - match: '\bclass\b'
+      scope: storage.type.class.emscript
+    - match: '{{builtin_type}}'
+      scope: storage.type.emscript
+
+  constants:
+    - match: '\b(?:true|false)\b'
+      scope: constant.language.boolean.emscript
+    - match: '\b(?:__LINE__|__FILE__)\b'
+      scope: constant.language.macro.emscript
+    # CONSTANT_STYLE names (host constants such as MB_OK, WIFI_SSID)
+    - match: '\b[A-Z][A-Z0-9_]{2,}\b'
+      scope: constant.other.emscript
+
+  calls:
+    # Class.member(  and  name(
+    - match: '\b({{ident}})\s*(\.)\s*({{ident}})\s*(?=\()'
+      captures:
+        1: support.class.emscript
+        2: punctuation.accessor.dot.emscript
+        3: variable.function.emscript
+    - match: '\b({{ident}})\s*(?=\()'
+      scope: variable.function.emscript
+    # Class.member
+    - match: '\b({{ident}})\s*(\.)\s*({{ident}})'
+      captures:
+        1: variable.other.emscript
+        2: punctuation.accessor.dot.emscript
+        3: variable.other.member.emscript
 
   operators:
-    - match: '(!=|<=|>=|==|<|>|=|\+|-|/|\\*)'
-      scope: keyword.operator.ems
+    - match: '==|!=|<=|>=|&&|\|\||<<|>>|\+\+|--'
+      scope: keyword.operator.emscript
+    - match: '[=+\-*/%<>!~&|^?]'
+      scope: keyword.operator.emscript
 
-  consts:
-    - match: '\b(MB_ICONSTOP|MB_ICONQUESTION|MB_ICONWARNING|MB_ICONINFORMATION|MB_YESNO|MB_OK|MB_ABORTRETRYIGNORE|MB_RETRYCANCEL|MB_OKCANCEL|MB_YESNOCANCEL)\b'
-      scope: support.variable.builtin.ems
-
-  variable:
-    - match: '\b[_A-Za-z][_A-Za-z0-9]*\b'
-      scope: variable.other.ems
+  punctuation:
+    - match: ';'
+      scope: punctuation.terminator.statement.emscript
+    - match: ','
+      scope: punctuation.separator.emscript
+    - match: ':'
+      scope: punctuation.separator.emscript
+    - match: '[(){}\[\]]'
+      scope: punctuation.section.emscript

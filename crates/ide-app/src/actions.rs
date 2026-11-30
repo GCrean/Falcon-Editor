@@ -88,6 +88,12 @@ actions!(
         FindPrevious,
         CloseFind,
         RunSearch,
+        Fold,
+        Unfold,
+        FoldAll,
+        UnfoldAll,
+        FormatDocument,
+        FormatSelection,
     ]
 );
 
@@ -161,6 +167,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-shift-f", FindInFiles, None),
         KeyBinding::new("secondary-shift-v", TogglePreview, None),
         KeyBinding::new("secondary-shift-h", ReplaceInFiles, None),
+        // Windows reports Shift+[ as the key `{` with no Shift modifier, other platforms as `[` with Shift.
+        KeyBinding::new("shift-alt-f", FormatDocument, None),
+        KeyBinding::new("secondary-shift-alt-f", FormatSelection, None),
+        KeyBinding::new("secondary-shift-[", Fold, None),
+        KeyBinding::new("secondary-{", Fold, None),
+        KeyBinding::new("secondary-shift-]", Unfold, None),
+        KeyBinding::new("secondary-}", Unfold, None),
         KeyBinding::new("f3", FindNext, None),
         KeyBinding::new("shift-f3", FindPrevious, None),
         KeyBinding::new("enter", FindNext, Some("FindBar")),

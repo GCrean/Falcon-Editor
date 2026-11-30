@@ -84,6 +84,8 @@ pub struct LspServerConfig {
     /// If set, connect to `127.0.0.1:<port>` instead of using stdio (the command is still
     /// launched first when non-empty; `{port}` in args is replaced).
     pub port: Option<u16>,
+    /// A JSON object sent to the server as `initializationOptions`; empty for none.
+    pub init_options: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]

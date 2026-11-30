@@ -20,7 +20,7 @@ Programmed by Gary Crean. Copyright © 2026 Thunderlight Software.
 
 **Protocol clients** — the same configuration style for all four
 - **LSP** (Language Server Protocol): diagnostics, hover, go to definition / declaration / type / implementation,
-  find references, rename, completion
+  find references, rename, completion, code folding (chevrons in the gutter, `Ctrl+Shift+[` / `]`), colour swatches, semantic highlighting and formatting (document and selection)
 - **DAP** (Debug Adapter Protocol): breakpoints, step over / in / out, pause, call stack, variables, debug console
 - **BSP** (Build Server Protocol): build targets, compile / test / run, task progress, build diagnostics
   (View > Build)

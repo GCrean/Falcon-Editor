@@ -185,6 +185,8 @@ struct AddForm {
     extra: Entity<TextField>,
     /// Language servers only: the files that mark a project's root.
     markers: Entity<TextField>,
+    /// Language servers only: a JSON object for the server's `initializationOptions`.
+    init_options: Entity<TextField>,
     /// The server is reached over TCP (otherwise through the program's stdin / stdout).
     tcp: bool,
     /// Preview servers: the editor renders the files itself.
@@ -203,6 +205,7 @@ impl AddForm {
             command: cx.new(|cx| TextField::new("", "the program and its arguments", cx)),
             extra: cx.new(|cx| TextField::new("", extra_placeholder, cx)),
             markers: cx.new(|cx| TextField::new("", "optional, e.g. Cargo.toml, go.mod", cx)),
+            init_options: cx.new(|cx| TextField::new("", "optional JSON object, e.g. {\"semanticTokens\": true}", cx)),
             tcp: false,
             internal: false,
             port: cx.new(|cx| TextField::new("", "1 - 65535, e.g. 38697", cx)),
@@ -996,6 +999,7 @@ impl SettingsView {
             .child(Self::row(extra_label, Some(extra_hint.into()), form.extra.clone()))
             .when(kind == Kind::Lsp, |d| {
                 d.child(Self::row("Root markers", Some("Files that mark a project's root (the folder the server starts in), separated by commas".into()), form.markers.clone()))
+                    .child(Self::row("Initialization options", Some("A JSON object sent to the server when it starts (its initializationOptions), for server settings such as gopls' semanticTokens".into()), form.init_options.clone()))
             })
             .child(div().pt(px(8.)).flex().flex_row().child(Self::pill(("server-add", form_index(kind)), "Add server".into()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_server(kind, cx)))))
             .children(form.error.clone().map(|e| div().pt(px(8.)).text_size(px(12.)).text_color(c(theme::ERROR())).child(e)))
@@ -1009,9 +1013,9 @@ impl SettingsView {
         let ix = form_index(kind);
         let read = |f: &Entity<TextField>, cx: &App| f.read(cx).text().trim().to_string();
         let internal = kind == crate::servers::Kind::Psp && self.forms[ix].internal;
-        let (name, extensions, command_line, extra, markers, port_text) = {
+        let (name, extensions, command_line, extra, markers, port_text, init_options) = {
             let f = &self.forms[ix];
-            (read(&f.name, cx), read(&f.extensions, cx), read(&f.command, cx), read(&f.extra, cx), read(&f.markers, cx), if f.tcp { Some(read(&f.port, cx)) } else { None })
+            (read(&f.name, cx), read(&f.extensions, cx), read(&f.command, cx), read(&f.extra, cx), read(&f.markers, cx), if f.tcp { Some(read(&f.port, cx)) } else { None }, read(&f.init_options, cx))
         };
         // The port is only taken in TCP mode; an unreadable one is an error rather than silently dropped.
         let port = match port_text.as_deref() {
@@ -1035,6 +1039,7 @@ impl SettingsView {
             args: parts.collect(),
             extra,
             root_markers: markers.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect(),
+            init_options,
             port,
             internal,
         };
@@ -1043,7 +1048,7 @@ impl SettingsView {
                 let f = &mut self.forms[ix];
                 f.error = None;
                 f.notice = Some(format!("Added {name}. It is listed on the left."));
-                for field in [f.name.clone(), f.extensions.clone(), f.command.clone(), f.extra.clone(), f.markers.clone(), f.port.clone()] {
+                for field in [f.name.clone(), f.extensions.clone(), f.command.clone(), f.extra.clone(), f.markers.clone(), f.init_options.clone(), f.port.clone()] {
                     field.update(cx, |t, cx| t.set_text("", cx));
                 }
             }
@@ -1079,6 +1084,9 @@ impl SettingsView {
                     .child(Self::fact("Language ID", c.language_id.clone()));
                 if !c.root_markers.is_empty() {
                     rows = rows.child(Self::fact("Root markers", c.root_markers.join(", ")));
+                }
+                if !c.init_options.trim().is_empty() {
+                    rows = rows.child(Self::fact("Initialization options", c.init_options.trim().to_string()));
                 }
                 if !c.env.is_empty() {
                     rows = rows.child(Self::fact("Environment", format_env(&c.env)));

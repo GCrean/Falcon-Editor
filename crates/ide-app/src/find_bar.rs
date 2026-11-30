@@ -197,6 +197,9 @@ impl Render for FindBar {
             .border_1()
             .border_color(c(theme::BORDER_STRONG()))
             .shadow_lg()
+            // The bar floats over the editor: a click on it must not also reach the editor underneath
+            // (that moved the caret, dropped the selected match and took the keyboard focus).
+            .occlude()
             .child(first_row)
             .children(second_row)
     }

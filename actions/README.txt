@@ -3,7 +3,8 @@ C++.actions, Python.actions ... (TOML syntax).
 
 A file holds, for its file types:
   extensions = [...]        which files it applies to
-  [lsp]                     the language server (command, args, language_id, root_markers, env, port)
+  [lsp]                     the language server (command, args, language_id, root_markers, env, port,
+                            init_options = a JSON object sent as the server's initializationOptions)
   [dap]                     the debug adapter (command, args, port, adapter_type, launch_defaults)
   [bsp]                     the build server, Build Server Protocol (command, args, root_markers, env)
   [psp]                     the preview server, Preview Server Protocol (command, args, format, root_markers, env, port, pipe, internal)

@@ -13,8 +13,9 @@ use gpui::{
 };
 use ide_core::text::{byte_to_display, display_to_byte, expand_tabs};
 use ide_core::{Buffer, Selection};
-use ide_lsp::{Completion, Diagnostic, Severity};
-use ide_syntax::{DocumentHighlights, GrammarSet, Span};
+use ide_core::fold::FoldState;
+use ide_lsp::{ColorInfo, Completion, Diagnostic, SemanticTokens, Severity};
+use ide_syntax::{DocumentHighlights, GrammarSet, Span, TokenStyle};
 use std::collections::BTreeSet;
 
 use crate::actions::*;
@@ -119,6 +120,8 @@ struct Metrics {
     v_marks: Vec<(Pixels, usize, String)>,
     h_track: Option<Bounds<Pixels>>,
     h_thumb: Option<Bounds<Pixels>>,
+    /// Fold chevrons and `...` markers on screen, each with the line whose fold they toggle.
+    fold_hits: Vec<(Bounds<Pixels>, usize)>,
 }
 
 pub struct EditorView {
@@ -128,6 +131,9 @@ pub struct EditorView {
     focus_handle: FocusHandle,
     scroll: Point<Pixels>,
     reveal: bool,
+    /// With `reveal`: a caret near the top or bottom edge is scrolled to the middle instead (find results
+    /// would otherwise sit under the find bar or on the last row).
+    reveal_center: bool,
     drag: Drag,
     /// Char offset of the start of the word the pointer is resting on, if any.
     hover_target: Option<usize>,
@@ -155,6 +161,16 @@ pub struct EditorView {
     find_current: Option<usize>,
     completion: Option<CompletionList>,
     completion_req: u64,
+    /// Foldable regions reported by the language server and which of them are collapsed.
+    pub folds: FoldState,
+    /// Which language-server answer `folds` last took its ranges from (see `LspHub::fold_rev`).
+    fold_rev: u64,
+    /// Colour literals reported by the language server, sorted by position.
+    colors: Vec<ColorInfo>,
+    /// Semantic tokens from the language server, painted over the grammar's colours; `semantic_rev` is the
+    /// answer they came from (see `LspHub::semantic`).
+    semantic: Option<std::sync::Arc<SemanticTokens>>,
+    semantic_rev: u64,
 }
 
 impl Focusable for EditorView {
@@ -171,6 +187,7 @@ impl EditorView {
             focus_handle: cx.focus_handle(),
             scroll: point(px(0.), px(0.)),
             reveal: true,
+            reveal_center: false,
             drag: Drag::None,
             hover_target: None,
             hover_gen: 0,
@@ -193,6 +210,11 @@ impl EditorView {
             find_current: None,
             completion: None,
             completion_req: 0,
+            folds: FoldState::default(),
+            fold_rev: 0,
+            colors: Vec::new(),
+            semantic: None,
+            semantic_rev: 0,
         }
     }
 
@@ -220,6 +242,9 @@ impl EditorView {
     /// Replace the content with text that changed on disk (history is discarded, buffer is clean).
     pub fn reload_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.buffer.reload(text);
+        self.folds.unfold_all();
+        self.folds.clamp(self.buffer.line_count());
+        self.semantic = None;
         self.recompute_git_changes();
         self.marked = None;
         self.reveal = false;
@@ -243,7 +268,14 @@ impl EditorView {
 
     /// Apply a buffer mutation, keep the caret visible and redraw.
     pub fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
+        let (caret_before, lines_before) = (self.caret_line(), self.buffer.line_count());
+        let before = self.semantic.is_some().then(|| {
+            let (line, col) = self.buffer.char_to_line_col(self.buffer.cursor());
+            (line, col, self.buffer.line_len_chars(line))
+        });
         f(&mut self.buffer);
+        self.sync_folds(caret_before, lines_before);
+        self.shift_semantic(before, lines_before);
         self.marked = None;
         self.reveal = true;
         self.revalidate_completion();
@@ -256,6 +288,180 @@ impl EditorView {
         if self.diagnostics != diagnostics {
             self.diagnostics = diagnostics;
             cx.notify();
+        }
+    }
+
+    // ---- folding and colour swatches ----
+
+    fn caret_line(&self) -> usize {
+        self.buffer.char_to_line_col(self.buffer.cursor()).0
+    }
+
+    /// The text changed: move the fold ranges along with it (the server will send exact ones shortly),
+    /// and unfold whatever now hides the caret.
+    fn sync_folds(&mut self, caret_before: usize, lines_before: usize) {
+        if self.folds.ranges().is_empty() {
+            return;
+        }
+        let lines = self.buffer.line_count();
+        let caret = self.caret_line();
+        if lines != lines_before {
+            self.folds.shift_after(caret.min(caret_before), lines as isize - lines_before as isize);
+            self.folds.clamp(lines);
+        }
+        self.folds.reveal(caret);
+    }
+
+    /// Fold ranges from the language server's answer number `rev`; an answer is taken once, because
+    /// edits since then have moved the ranges on. Collapsed ranges stay collapsed while they still start on the same line.
+    pub fn set_fold_ranges(&mut self, rev: u64, ranges: &[ide_lsp::FoldingRange], cx: &mut Context<Self>) {
+        if rev == self.fold_rev {
+            return;
+        }
+        self.fold_rev = rev;
+        let lines = self.buffer.line_count();
+        let changed = self.folds.set_ranges(ranges.iter().map(|r| (r.start_line as usize, r.end_line as usize)), lines);
+        if changed {
+            self.folds.reveal(self.caret_line());
+            cx.notify();
+        }
+    }
+
+    /// Semantic tokens from the language server's answer number `rev` (taken once, like fold ranges).
+    pub fn set_semantic_tokens(&mut self, rev: u64, tokens: Option<std::sync::Arc<SemanticTokens>>, cx: &mut Context<Self>) {
+        if rev == self.semantic_rev {
+            return;
+        }
+        self.semantic_rev = rev;
+        self.semantic = tokens;
+        cx.notify();
+    }
+
+    /// The text changed under tokens that the server has not re-sent yet: keep them on the text they
+    /// described. `before` is the caret's (line, column, line length) before the edit.
+    fn shift_semantic(&mut self, before: Option<(usize, usize, usize)>, lines_before: usize) {
+        let (Some((line_before, _, len_before)), Some(tokens)) = (before, self.semantic.as_mut()) else { return };
+        let tokens = std::sync::Arc::make_mut(tokens);
+        let (line, col) = self.buffer.char_to_line_col(self.buffer.cursor());
+        let lines = self.buffer.line_count();
+        if lines != lines_before {
+            // Lines below the edit move; tokens on lines that were removed go away.
+            let at = line.min(line_before) as u32;
+            let delta = lines as i64 - lines_before as i64;
+            tokens.tokens.retain_mut(|t| {
+                if t.line <= at {
+                    return true;
+                }
+                let moved = t.line as i64 + delta;
+                if delta < 0 && moved <= at as i64 {
+                    return false;
+                }
+                t.line = moved as u32;
+                true
+            });
+        } else if line == line_before {
+            // Typing or deleting on one line: the tokens after the caret slide, one around it grows or shrinks.
+            let n = self.buffer.line_len_chars(line) as i64 - len_before as i64;
+            if n == 0 {
+                return;
+            }
+            let pos = if n > 0 { col as i64 - n } else { col as i64 }.max(0) as u32;
+            let shift = |v: u32| (v as i64 + n).max(0) as u32;
+            for t in tokens.tokens.iter_mut().filter(|t| t.line as usize == line) {
+                if t.start >= pos {
+                    t.start = shift(t.start);
+                } else if t.start + t.length > pos {
+                    t.length = shift(t.length);
+                }
+            }
+        }
+    }
+
+    pub fn set_colors(&mut self, mut colors: Vec<ColorInfo>, cx: &mut Context<Self>) {
+        colors.sort_by_key(|c| (c.start_line, c.start_col));
+        if self.colors != colors {
+            self.colors = colors;
+            cx.notify();
+        }
+    }
+
+    pub fn has_folds(&self) -> bool {
+        !self.folds.ranges().is_empty()
+    }
+
+    /// After folding: a caret inside the hidden lines moves to the end of the line that stays visible.
+    fn keep_caret_visible(&mut self) {
+        let line = self.caret_line();
+        if self.folds.is_hidden(line) {
+            let shown = self.folds.prev_visible(line);
+            let end = self.buffer.line_col_to_char(shown, self.buffer.line_len_chars(shown));
+            self.buffer.set_selection(Selection::caret(end));
+        }
+    }
+
+    /// Fold the innermost range around the caret that is not folded yet.
+    pub fn fold_at_caret(&mut self, cx: &mut Context<Self>) {
+        let line = self.caret_line();
+        let target = self.folds.enclosing(line).into_iter().find(|s| !self.folds.is_collapsed(*s));
+        if let Some(start) = target {
+            self.folds.fold(start);
+            self.keep_caret_visible();
+            cx.emit(EditorChanged);
+            cx.notify();
+        }
+    }
+
+    /// Unfold the range that starts on the caret's line, else the innermost folded range around it.
+    pub fn unfold_at_caret(&mut self, cx: &mut Context<Self>) {
+        let line = self.caret_line();
+        let target = self.folds.enclosing(line).into_iter().find(|s| self.folds.is_collapsed(*s));
+        if let Some(start) = target {
+            self.folds.unfold(start);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_fold(&mut self, line: usize, cx: &mut Context<Self>) {
+        if self.folds.toggle(line) {
+            self.keep_caret_visible();
+            cx.emit(EditorChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn fold_all(&mut self, cx: &mut Context<Self>) {
+        if self.folds.fold_all() {
+            self.keep_caret_visible();
+            cx.emit(EditorChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn unfold_all(&mut self, cx: &mut Context<Self>) {
+        if self.folds.unfold_all() {
+            cx.notify();
+        }
+    }
+
+    /// Window y of the top of `line`'s row.
+    fn line_top(&self, m: &Metrics, line: usize) -> Pixels {
+        m.text_bounds.top() + m.line_height * self.folds.row_of(line) as f32 - self.scroll.y
+    }
+
+    /// How many buffer lines the caret must move to go `rows` rows up (negative) or down: a folded
+    /// region counts as the one row it is drawn on.
+    fn row_delta(&self, rows: isize) -> isize {
+        if !self.folds.has_collapsed() {
+            return rows;
+        }
+        let (line, count) = (self.caret_line() as isize, self.buffer.line_count() as isize);
+        let target = self.folds.row_of(line as usize) as isize + rows;
+        if target < 0 {
+            -line - 1
+        } else if target >= self.folds.row_count(count as usize) as isize {
+            count - line
+        } else {
+            self.folds.line_of_row(target as usize) as isize - line
         }
     }
 
@@ -305,6 +511,7 @@ impl EditorView {
         let col = utf16_to_char_col(&self.buffer.line_text(line), utf16_col as u32);
         let offset = self.buffer.line_col_to_char(line, col);
         self.buffer.set_selection(Selection::caret(offset));
+        self.folds.reveal(line);
         self.reveal = true;
         cx.emit(EditorChanged);
         cx.notify();
@@ -327,7 +534,12 @@ impl EditorView {
     pub fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         let len = self.buffer.len_chars();
         self.buffer.set_selection(Selection { anchor: range.start.min(len), head: range.end.min(len) });
+        for offset in [range.start, range.end] {
+            let line = self.buffer.char_to_line_col(offset).0;
+            self.folds.reveal(line);
+        }
         self.reveal = true;
+        self.reveal_center = true;
         cx.emit(EditorChanged);
         cx.notify();
     }
@@ -353,7 +565,7 @@ impl EditorView {
         let x = shaped.x_for_index(byte_to_display(&text, byte, tab_width));
         Some(point(
             m.text_bounds.left() + px(8.) + x - self.scroll.x,
-            m.text_bounds.top() + m.line_height * (line + 1) as f32 - self.scroll.y,
+            m.text_bounds.top() + m.line_height * (self.folds.row_of(line) + 1) as f32 - self.scroll.y,
         ))
     }
 
@@ -394,8 +606,35 @@ impl EditorView {
     }
 
     /// Apply edits from a language server (e.g. a rename), last position first so earlier offsets stay valid.
+    /// The selection as an LSP range (start line, start column, end line, end column; columns in UTF-16 units),
+    /// or `None` when nothing is selected.
+    pub fn selection_lsp_range(&self) -> Option<(u32, u32, u32, u32)> {
+        let sel = self.buffer.selection();
+        if sel.is_empty() {
+            return None;
+        }
+        let r = sel.range();
+        let position = |offset: usize| {
+            let (line, col) = self.buffer.char_to_line_col(offset);
+            (line as u32, char_to_utf16_col(&self.buffer.line_text(line), col))
+        };
+        let ((sl, sc), (el, ec)) = (position(r.start), position(r.end));
+        Some((sl, sc, el, ec))
+    }
+
+    /// Apply a formatter's edits as one undoable step and keep the caret on the same line and column
+    /// (as far as they still exist).
+    pub fn apply_format_edits(&mut self, edits: &[ide_lsp::LspTextEdit], cx: &mut Context<Self>) {
+        let (line, col) = self.buffer.char_to_line_col(self.buffer.cursor());
+        self.apply_lsp_edits(edits, cx);
+        let line = line.min(self.buffer.line_count().saturating_sub(1));
+        let caret = self.buffer.line_col_to_char(line, col);
+        self.buffer.set_selection(Selection::caret(caret));
+        cx.notify();
+    }
+
     pub fn apply_lsp_edits(&mut self, edits: &[ide_lsp::LspTextEdit], cx: &mut Context<Self>) {
-        let mut ranges: Vec<(Range<usize>, String)> = edits
+        let ranges: Vec<(Range<usize>, String)> = edits
             .iter()
             .map(|e| {
                 let to_offset = |line: u32, col: u32| {
@@ -407,12 +646,8 @@ impl EditorView {
                 (start..end, e.new_text.clone())
             })
             .collect();
-        ranges.sort_by(|a, b| b.0.start.cmp(&a.0.start));
-        self.edit(cx, |b| {
-            for (range, text) in ranges {
-                b.replace(range, &text);
-            }
-        });
+        // One undoable step, whatever order the server listed the edits in.
+        self.edit(cx, |b| b.replace_many(ranges));
     }
 
     fn on_right_click(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -564,7 +799,7 @@ impl EditorView {
         let x = shaped.x_for_index(byte_to_display(&text, byte, tab_width));
         Some(point(
             m.text_bounds.left() + TEXT_PAD + x - self.scroll.x,
-            m.text_bounds.top() + m.line_height * (list.line + 1) as f32 - self.scroll.y,
+            m.text_bounds.top() + m.line_height * (self.folds.row_of(list.line) + 1) as f32 - self.scroll.y,
         ))
     }
 
@@ -686,7 +921,7 @@ impl EditorView {
     fn offset_at(&self, window: &Window, pos: Point<Pixels>) -> usize {
         let Some(m) = self.metrics.as_ref() else { return self.buffer.cursor() };
         let rel_y = pos.y - m.text_bounds.top() + self.scroll.y;
-        let line = if rel_y < px(0.) { 0 } else { ((rel_y / m.line_height) as usize).min(self.buffer.line_count() - 1) };
+        let line = if rel_y < px(0.) { 0 } else { self.folds.line_of_row((rel_y / m.line_height) as usize).min(self.buffer.line_count() - 1) };
         let text = self.buffer.line_text(line);
         // Text is painted `TEXT_PAD` right of the text area's edge; account for it when hit-testing.
         let x = pos.x - m.text_bounds.left() - TEXT_PAD + self.scroll.x;
@@ -760,11 +995,16 @@ impl EditorView {
             }
         }
 
+        // A fold chevron in the gutter, or the `...` of a collapsed region, toggles that fold.
+        if let Some(&(_, line)) = m.fold_hits.iter().find(|(b, _)| b.contains(&e.position)) {
+            self.toggle_fold(line, cx);
+            return;
+        }
         let offset = self.offset_at(window, e.position);
         let in_gutter = e.position.x < m.text_bounds.left();
         if in_gutter && e.position.x < m.left + px(20.) {
             let rel_y = (e.position.y - m.text_bounds.top() + self.scroll.y).max(px(0.));
-            let line = ((rel_y / m.line_height) as usize).min(self.buffer.line_count().saturating_sub(1));
+            let line = self.folds.line_of_row((rel_y / m.line_height) as usize).min(self.buffer.line_count().saturating_sub(1));
             cx.emit(GutterClicked(line));
             return;
         }
@@ -832,7 +1072,7 @@ impl EditorView {
         if rel_y < px(0.) {
             return None;
         }
-        let line = (rel_y / m.line_height) as usize;
+        let line = self.folds.line_of_row((rel_y / m.line_height) as usize);
         if line >= self.buffer.line_count() {
             return None;
         }
@@ -981,8 +1221,6 @@ editor_actions! {
     right: Right => |b| b.move_right(false);
     select_left: SelectLeft => |b| b.move_left(true);
     select_right: SelectRight => |b| b.move_right(true);
-    select_up: SelectUp => |b| b.move_vertical(-1, true);
-    select_down: SelectDown => |b| b.move_vertical(1, true);
     word_left: WordLeft => |b| b.move_word_left(false);
     word_right: WordRight => |b| b.move_word_right(false);
     select_word_left: SelectWordLeft => |b| b.move_word_left(true);
@@ -1001,21 +1239,39 @@ editor_actions! {
 }
 
 impl EditorView {
+    fn move_rows(&mut self, rows: isize, extend: bool, cx: &mut Context<Self>) {
+        let lines = self.row_delta(rows);
+        self.edit(cx, |b| b.move_vertical(lines, extend));
+    }
     fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
-        let n = self.page_rows();
-        self.edit(cx, |b| b.move_vertical(-n, false));
+        self.move_rows(-self.page_rows(), false, cx);
     }
     fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
-        let n = self.page_rows();
-        self.edit(cx, |b| b.move_vertical(n, false));
+        self.move_rows(self.page_rows(), false, cx);
     }
     fn select_page_up(&mut self, _: &SelectPageUp, _: &mut Window, cx: &mut Context<Self>) {
-        let n = self.page_rows();
-        self.edit(cx, |b| b.move_vertical(-n, true));
+        self.move_rows(-self.page_rows(), true, cx);
     }
     fn select_page_down(&mut self, _: &SelectPageDown, _: &mut Window, cx: &mut Context<Self>) {
-        let n = self.page_rows();
-        self.edit(cx, |b| b.move_vertical(n, true));
+        self.move_rows(self.page_rows(), true, cx);
+    }
+    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_rows(-1, true, cx);
+    }
+    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_rows(1, true, cx);
+    }
+    fn fold(&mut self, _: &Fold, _: &mut Window, cx: &mut Context<Self>) {
+        self.fold_at_caret(cx);
+    }
+    fn unfold(&mut self, _: &Unfold, _: &mut Window, cx: &mut Context<Self>) {
+        self.unfold_at_caret(cx);
+    }
+    fn fold_all_action(&mut self, _: &FoldAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.fold_all(cx);
+    }
+    fn unfold_all_action(&mut self, _: &UnfoldAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.unfold_all(cx);
     }
     fn scroll_line_up(&mut self, _: &ScrollLineUp, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(h) = self.metrics.as_ref().map(|m| m.line_height) {
@@ -1032,13 +1288,13 @@ impl EditorView {
         if self.completion.is_some() {
             return self.move_completion(-1, cx);
         }
-        self.edit(cx, |b| b.move_vertical(-1, false));
+        self.move_rows(-1, false, cx);
     }
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
         if self.completion.is_some() {
             return self.move_completion(1, cx);
         }
-        self.edit(cx, |b| b.move_vertical(1, false));
+        self.move_rows(1, false, cx);
     }
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(sel) = self.completion.as_ref().map(|l| l.selected) {
@@ -1181,7 +1437,7 @@ impl EntityInputHandler for EditorView {
         let x = shaped.x_for_index(byte_to_display(&text, byte, tab_width));
         let origin = point(
             m.text_bounds.left() + TEXT_PAD + x - self.scroll.x,
-            m.text_bounds.top() + m.line_height * line as f32 - self.scroll.y,
+            self.line_top(&m, line),
         );
         Some(Bounds::new(origin, size(px(2.), m.line_height)))
     }
@@ -1201,7 +1457,8 @@ struct EditorElement {
 }
 
 struct VisibleLine {
-    index: usize,
+    /// Row the line is drawn on (differs from its line number when folds hide lines above it).
+    row: usize,
     shaped: ShapedLine,
     number: Option<ShapedLine>,
 }
@@ -1221,6 +1478,12 @@ struct Prepaint {
     /// Git change marks in the gutter: (bounds, colour).
     git_marks: Vec<(Bounds<Pixels>, u32)>,
     exec_band: Option<Bounds<Pixels>>,
+    /// `...` placed after the text of a collapsed line.
+    fold_markers: Vec<(Bounds<Pixels>, ShapedLine)>,
+    /// Fold chevrons in the gutter: (origin, glyph).
+    chevrons: Vec<(Point<Pixels>, ShapedLine)>,
+    /// Colour chips drawn after the text of lines that contain colour literals.
+    swatches: Vec<(Bounds<Pixels>, gpui::Rgba)>,
     caret: Option<Bounds<Pixels>>,
     v_thumb: Option<Bounds<Pixels>>,
     h_thumb: Option<Bounds<Pixels>>,
@@ -1249,6 +1512,54 @@ fn resolve_font(window: &Window, family: &str) -> Font {
         }
     }
     font(SharedString::from(family.to_string()))
+}
+
+/// Byte offset in `text` of an LSP UTF-16 column (clamped to the line's end).
+fn utf16_to_byte(text: &str, utf16: u32) -> usize {
+    let mut units = 0u32;
+    for (byte, ch) in text.char_indices() {
+        if units >= utf16 {
+            return byte;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    text.len()
+}
+
+/// The coloured spans of `line` from semantic tokens (ordered by position), for token types the theme styles.
+fn semantic_spans(tokens: &SemanticTokens, styles: &[Option<TokenStyle>], line: usize, text: &str) -> Vec<Span> {
+    let first = tokens.tokens.partition_point(|t| (t.line as usize) < line);
+    let mut out: Vec<Span> = Vec::new();
+    for t in tokens.tokens[first..].iter().take_while(|t| t.line as usize == line) {
+        let Some(Some(style)) = styles.get(t.token_type as usize) else { continue };
+        let range = utf16_to_byte(text, t.start)..utf16_to_byte(text, t.start.saturating_add(t.length));
+        // Tokens must not overlap (the protocol forbids it, but servers and stale data can).
+        if range.is_empty() || out.last().is_some_and(|last| range.start < last.range.end) {
+            continue;
+        }
+        out.push(Span { range, color: style.color, bold: style.bold, italic: style.italic });
+    }
+    out
+}
+
+/// `base` with `over` painted on top: the parts of base spans under an overlay span are cut away.
+fn overlay_spans(base: Option<&[Span]>, over: Vec<Span>) -> Vec<Span> {
+    let mut out = Vec::with_capacity(base.map_or(0, <[Span]>::len) + over.len());
+    for b in base.unwrap_or(&[]) {
+        let mut start = b.range.start;
+        for o in over.iter().filter(|o| o.range.end > b.range.start && o.range.start < b.range.end) {
+            if o.range.start > start {
+                out.push(Span { range: start..o.range.start, ..b.clone() });
+            }
+            start = start.max(o.range.end);
+        }
+        if start < b.range.end {
+            out.push(Span { range: start..b.range.end, ..b.clone() });
+        }
+    }
+    out.extend(over);
+    out.sort_by_key(|s| s.range.start);
+    out
 }
 
 /// Build text runs for a tab-expanded line from highlight spans over the raw line text.
@@ -1353,7 +1664,8 @@ impl gpui::Element for EditorElement {
         // Scroll limits and clamping.
         let (vw, vh) = (text_bounds.size.width, text_bounds.size.height);
         let pad = px(8.);
-        let max_y = (line_count as f32 * line_height - line_height).max(px(0.));
+        let row_count = ed.folds.row_count(line_count);
+        let max_y = (row_count as f32 * line_height - line_height).max(px(0.));
         let content_w = char_width * ed.max_cols as f32 + pad * 2.;
         let max_x = (content_w - vw).max(px(0.));
         let mut scroll = ed.scroll;
@@ -1363,9 +1675,12 @@ impl gpui::Element for EditorElement {
         let caret_text = ed.buffer.line_text(caret_line);
         let caret_prefix: String = caret_text.chars().take(caret_col).collect();
         let caret_x = char_width * expand_tabs(&caret_prefix, tab_width).chars().count() as f32;
-        let caret_y = line_height * caret_line as f32;
+        let caret_y = line_height * ed.folds.row_of(caret_line) as f32;
         if ed.reveal {
-            if caret_y < scroll.y {
+            let edge = line_height * 3.;
+            if ed.reveal_center && (caret_y < scroll.y + edge || caret_y + line_height > scroll.y + vh - edge) {
+                scroll.y = caret_y - (vh - line_height) / 2.;
+            } else if caret_y < scroll.y {
                 scroll.y = caret_y;
             } else if caret_y + line_height > scroll.y + vh {
                 scroll.y = caret_y + line_height - vh;
@@ -1381,8 +1696,9 @@ impl gpui::Element for EditorElement {
         scroll.x = scroll.x.clamp(px(0.), max_x);
 
         // Visible line range (+1 line of slack so partially visible lines are drawn).
-        let first = ((scroll.y / line_height) as usize).min(line_count.saturating_sub(1));
-        let last = (((scroll.y + vh) / line_height).ceil() as usize + 1).min(line_count);
+        let first_row = ((scroll.y / line_height) as usize).min(row_count - 1);
+        let last_row = (((scroll.y + vh) / line_height).ceil() as usize + 1).min(row_count);
+        let visible = ed.folds.visible_lines(first_row, last_row - first_row, line_count);
 
         let base_run = TextRun {
             len: 0,
@@ -1394,38 +1710,77 @@ impl gpui::Element for EditorElement {
         };
         let sel = ed.buffer.selection();
         let sel_range = sel.range();
+        let sem = ed.semantic.clone();
         // An interface theme may bring its own code colours.
         let code_theme = crate::theme_store::ThemeStore::syntax_theme(cx);
-        let (spans, pending) = match SyntaxStore::get(cx) {
+        let (spans, pending, styles) = match SyntaxStore::get(cx) {
             Some((set, id)) => {
                 let name = code_theme.filter(|t| set.themes.contains_key(t)).unwrap_or_else(|| settings.theme.clone());
-                self.editor.update(cx, |ed, _| ed.highlight_range(&set, id, &name, first, last))
+                // The theme's colour for each token type of the server's legend (`None`: leave it to the grammar).
+                let styles: Vec<Option<TokenStyle>> = sem
+                    .as_ref()
+                    .map(|t| t.types.iter().map(|ty| set.theme(&name).and_then(|theme| ide_syntax::token_style(theme, ty))).collect())
+                    .unwrap_or_default();
+                let (spans, pending) = self.editor.update(cx, |ed, _| {
+                    // Folded lines split the window into runs of consecutive lines; highlight each run.
+                    let (mut spans, mut pending, mut i) = (Vec::with_capacity(visible.len()), false, 0);
+                    while i < visible.len() {
+                        let mut j = i + 1;
+                        while j < visible.len() && visible[j].1 == visible[j - 1].1 + 1 {
+                            j += 1;
+                        }
+                        let (run, behind) = ed.highlight_range(&set, id, &name, visible[i].1, visible[j - 1].1 + 1);
+                        spans.extend(run);
+                        pending |= behind;
+                        i = j;
+                    }
+                    (spans, pending)
+                });
+                (spans, pending, styles)
             }
-            None => (vec![None; last - first], false),
+            None => (vec![None; visible.len()], false, Vec::new()),
         };
         if pending {
             window.request_animation_frame();
         }
         let ed = self.editor.read(cx);
-        let mut lines = Vec::with_capacity(last - first);
+        let mut lines = Vec::with_capacity(visible.len());
         let mut selections = Vec::new();
         let mut diag_quads: Vec<(Bounds<Pixels>, u32)> = Vec::new();
         let mut find_quads: Vec<(Bounds<Pixels>, bool)> = Vec::new();
         let mut dots: Vec<Bounds<Pixels>> = Vec::new();
         let mut git_marks: Vec<(Bounds<Pixels>, u32)> = Vec::new();
         let mut exec_band = None;
-        for index in first..last {
+        let mut fold_markers: Vec<(Bounds<Pixels>, ShapedLine)> = Vec::new();
+        let mut chevrons: Vec<(Point<Pixels>, ShapedLine)> = Vec::new();
+        let mut fold_hits: Vec<(Bounds<Pixels>, usize)> = Vec::new();
+        let mut swatches: Vec<(Bounds<Pixels>, gpui::Rgba)> = Vec::new();
+        for (slot, &(row, index)) in visible.iter().enumerate() {
             let text = ed.buffer.line_text(index);
             let expanded = expand_tabs(&text, tab_width);
             let display: SharedString = if expanded.is_empty() { " ".into() } else { expanded.clone().into() };
             let runs = if expanded.is_empty() {
                 vec![TextRun { len: 1, ..base_run.clone() }]
             } else {
-                runs_for_line(&text, expanded.len(), tab_width, spans[index - first].as_deref(), &base_run)
+                // Semantic tokens from the language server win over the grammar's colours where they overlap.
+                let merged;
+                let line_spans: Option<&[Span]> = match &sem {
+                    Some(tokens) if !styles.is_empty() => {
+                        let over = semantic_spans(tokens, &styles, index, &text);
+                        if over.is_empty() {
+                            spans[slot].as_deref()
+                        } else {
+                            merged = overlay_spans(spans[slot].as_deref(), over);
+                            Some(&merged)
+                        }
+                    }
+                    _ => spans[slot].as_deref(),
+                };
+                runs_for_line(&text, expanded.len(), tab_width, line_spans, &base_run)
             };
             let shaped = text_system.shape_line(display, font_size, &runs, None);
 
-            let line_top = text_bounds.top() + line_height * index as f32 - scroll.y;
+            let line_top = text_bounds.top() + line_height * row as f32 - scroll.y;
             let line_left = text_bounds.left() + pad - scroll.x;
 
             // Diagnostics: underline the affected range of this line.
@@ -1503,7 +1858,46 @@ impl gpui::Element for EditorElement {
                 };
                 text_system.shape_line(label.into(), font_size, &[run], None)
             });
-            lines.push(VisibleLine { index, shaped, number });
+
+            // Fold chevron in the gutter, and a `...` marker after the text of a collapsed line.
+            let mut text_end = line_left + shaped.width;
+            if !ed.compact && ed.folds.is_foldable(index) {
+                let collapsed = ed.folds.is_collapsed(index);
+                if settings.line_numbers {
+                    let glyph = if collapsed { "\u{25B8}" } else { "\u{25BE}" };
+                    let run = TextRun {
+                        len: glyph.len(),
+                        color: c(if collapsed { theme::GUTTER_ACTIVE() } else { theme::GUTTER_TEXT() }).into(),
+                        ..base_run.clone()
+                    };
+                    let origin = point(gutter_bounds.right() - px(13.), line_top);
+                    chevrons.push((origin, text_system.shape_line(glyph.into(), font_size, &[run], None)));
+                    fold_hits.push((Bounds::new(point(gutter_bounds.right() - px(16.), line_top), size(px(16.), line_height)), index));
+                }
+                if collapsed {
+                    let run = TextRun { len: 3, color: c(theme::GUTTER_ACTIVE()).into(), ..base_run.clone() };
+                    let dots = text_system.shape_line("...".into(), font_size, &[run], None);
+                    let marker = Bounds::new(
+                        point(text_end + char_width, line_top + px(2.)),
+                        size(dots.width + px(8.), line_height - px(4.)),
+                    );
+                    text_end = marker.right() + char_width * 0.5;
+                    fold_hits.push((marker, index));
+                    fold_markers.push((marker, dots));
+                }
+            }
+
+            // Colour chips after the text (and the fold marker) of the line.
+            let first_color = ed.colors.partition_point(|col| (col.start_line as usize) < index);
+            let chip = line_height * 0.55;
+            let mut chip_x = text_end + char_width;
+            for col in ed.colors[first_color..].iter().take_while(|col| col.start_line as usize == index) {
+                let rgba = gpui::Rgba { r: col.red, g: col.green, b: col.blue, a: col.alpha };
+                swatches.push((Bounds::new(point(chip_x, line_top + (line_height - chip) / 2.), size(chip, chip)), rgba));
+                chip_x += chip + px(4.);
+            }
+
+            lines.push(VisibleLine { row, shaped, number });
         }
 
         let caret = Some(Bounds::new(
@@ -1562,7 +1956,7 @@ impl gpui::Element for EditorElement {
                     Severity::Info => (1, "Info"),
                     Severity::Hint => (0, "Hint"),
                 };
-                let y = track.top() + track.size.height * ((d.start_line as f32 * line_height + line_height * 0.5) / ext_y);
+                let y = track.top() + track.size.height * ((ed.folds.row_of(d.start_line as usize) as f32 * line_height + line_height * 0.5) / ext_y);
                 let key = (y / px(3.)) as i32;
                 let entry = buckets.entry(key).or_insert((rank, y, d.start_line as usize, Vec::new()));
                 if rank > entry.0 {
@@ -1604,6 +1998,7 @@ impl gpui::Element for EditorElement {
             h_track,
             h_thumb,
             v_marks,
+            fold_hits,
         };
 
         let (gutter_hit, track_hits) = if ed.compact {
@@ -1626,6 +2021,9 @@ impl gpui::Element for EditorElement {
             dots,
             git_marks,
             exec_band,
+            fold_markers,
+            chevrons,
+            swatches,
             caret,
             v_thumb,
             h_thumb,
@@ -1675,11 +2073,26 @@ impl gpui::Element for EditorElement {
             for line in &pre.lines {
                 let origin = point(
                     text_bounds.left() + pad - scroll.x,
-                    text_bounds.top() + line_height * line.index as f32 - scroll.y,
+                    text_bounds.top() + line_height * line.row as f32 - scroll.y,
                 );
                 if let Err(e) = line.shaped.paint(origin, line_height, window, cx) {
                     tracing::warn!("line paint failed: {e}");
                 }
+            }
+            for (marker, dots) in &pre.fold_markers {
+                let mut quad: PaintQuad = fill(*marker, gpui::rgba(0x8b94a433));
+                quad.corner_radii = Corners::all(px(3.));
+                window.paint_quad(quad);
+                if let Err(e) = dots.paint(point(marker.left() + px(4.), marker.top() - px(2.)), line_height, window, cx) {
+                    tracing::warn!("fold marker paint failed: {e}");
+                }
+            }
+            for (chip, color) in &pre.swatches {
+                let mut quad: PaintQuad = fill(*chip, *color);
+                quad.corner_radii = Corners::all(px(2.));
+                quad.border_widths = gpui::Edges::all(px(1.));
+                quad.border_color = gpui::rgba(0x8b94a4aa).into();
+                window.paint_quad(quad);
             }
             for (quad, color) in &pre.diag_quads {
                 window.paint_quad(fill(*quad, c(*color)));
@@ -1701,10 +2114,15 @@ impl gpui::Element for EditorElement {
             for line in &pre.lines {
                 if let Some(number) = &line.number {
                     let x = gutter_bounds.right() - px(14.) - number.width;
-                    let y = text_bounds.top() + line_height * line.index as f32 - scroll.y;
+                    let y = text_bounds.top() + line_height * line.row as f32 - scroll.y;
                     if let Err(e) = number.paint(point(x, y), line_height, window, cx) {
                         tracing::warn!("gutter paint failed: {e}");
                     }
+                }
+            }
+            for (origin, glyph) in &pre.chevrons {
+                if let Err(e) = glyph.paint(*origin, line_height, window, cx) {
+                    tracing::warn!("fold chevron paint failed: {e}");
                 }
             }
         });
@@ -1771,6 +2189,7 @@ impl gpui::Element for EditorElement {
             ed.scroll = scroll;
             ed.metrics = Some(metrics);
             ed.reveal = false;
+            ed.reveal_center = false;
         });
     }
 }
@@ -1812,6 +2231,10 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::select_page_down))
             .on_action(cx.listener(Self::scroll_line_up))
             .on_action(cx.listener(Self::scroll_line_down))
+            .on_action(cx.listener(Self::fold))
+            .on_action(cx.listener(Self::unfold))
+            .on_action(cx.listener(Self::fold_all_action))
+            .on_action(cx.listener(Self::unfold_all_action))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
@@ -1868,4 +2291,46 @@ fn utf16_to_char_col(text: &str, utf16: u32) -> usize {
 
 fn char_to_utf16_col(text: &str, col: usize) -> u32 {
     text.chars().take(col).map(|c| c.len_utf16() as u32).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ide_lsp::SemanticToken;
+
+    fn span(range: Range<usize>, c: u8) -> Span {
+        Span { range, color: [c, 0, 0], bold: false, italic: false }
+    }
+
+    #[test]
+    fn overlay_cuts_the_grammar_spans_under_a_token() {
+        let base = [span(0..10, 1), span(12..15, 2)];
+        let merged = overlay_spans(Some(&base), vec![span(3..5, 9), span(9..13, 8)]);
+        let got: Vec<_> = merged.iter().map(|s| (s.range.clone(), s.color[0])).collect();
+        assert_eq!(got, [(0..3, 1), (3..5, 9), (5..9, 1), (9..13, 8), (13..15, 2)]);
+        // Without a grammar the tokens stand alone.
+        assert_eq!(overlay_spans(None, vec![span(1..2, 5)]).len(), 1);
+    }
+
+    #[test]
+    fn token_columns_are_utf16_and_untyped_or_overlapping_tokens_are_skipped() {
+        // "a😀 fn": the emoji is 2 UTF-16 units and 4 bytes, so `fn` starts at unit 4 / byte 6.
+        let text = "a\u{1F600} fn";
+        assert_eq!((utf16_to_byte(text, 1), utf16_to_byte(text, 3), utf16_to_byte(text, 4), utf16_to_byte(text, 99)), (1, 5, 6, text.len()));
+        let style = Some(TokenStyle { color: [7, 7, 7], bold: true, italic: false });
+        let tokens = SemanticTokens {
+            types: vec!["keyword".into(), "other".into()],
+            modifiers: vec![],
+            tokens: vec![
+                SemanticToken { line: 0, start: 0, length: 1, token_type: 1, modifiers: 0 }, // type the theme does not style
+                SemanticToken { line: 1, start: 4, length: 2, token_type: 0, modifiers: 0 },
+                SemanticToken { line: 1, start: 5, length: 1, token_type: 0, modifiers: 0 }, // overlaps the previous one
+            ],
+        };
+        let styles = [style, None];
+        assert!(semantic_spans(&tokens, &styles, 0, text).is_empty());
+        let spans = semantic_spans(&tokens, &styles, 1, text);
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].range.clone(), spans[0].color, spans[0].bold), (6..8, [7, 7, 7], true));
+    }
 }

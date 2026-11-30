@@ -3263,7 +3263,7 @@ dependencies = [
 
 [[package]]
 name = "ide-actions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ide-core",
  "serde",
@@ -3275,7 +3275,7 @@ dependencies = [
 
 [[package]]
 name = "ide-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "ide-core",
@@ -3291,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "ide-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3322,7 +3322,7 @@ dependencies = [
 
 [[package]]
 name = "ide-bsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ide-lsp",
  "ide-transport",
@@ -3335,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "ide-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -3349,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "ide-dap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ide-transport",
  "serde",
@@ -3361,7 +3361,7 @@ dependencies = [
 
 [[package]]
 name = "ide-git"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "similar",
  "thiserror 2.0.21",
@@ -3369,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "ide-lsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ide-transport",
  "lsp-types",
@@ -3383,7 +3383,7 @@ dependencies = [
 
 [[package]]
 name = "ide-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ide-core",
  "ide-transport",
@@ -3397,11 +3397,11 @@ dependencies = [
 
 [[package]]
 name = "ide-openui"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ide-psp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "ide-lsp",
@@ -3417,7 +3417,7 @@ dependencies = [
 
 [[package]]
 name = "ide-syntax"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ide-core",
  "syntect",
@@ -3426,7 +3426,7 @@ dependencies = [
 
 [[package]]
 name = "ide-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",

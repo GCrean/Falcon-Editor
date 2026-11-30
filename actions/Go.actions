@@ -7,6 +7,8 @@ name = "gopls"
 command = "gopls"
 language_id = "go"
 root_markers = ["go.mod"]
+# gopls keeps semantic tokens off unless the client turns them on.
+init_options = '{"semanticTokens": true}'
 
 [dap]
 name = "delve"

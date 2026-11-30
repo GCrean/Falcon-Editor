@@ -149,6 +149,8 @@ impl Workspace {
         };
         let target = cache.ranges[ix].clone();
         editor.update(cx, |ed, cx| ed.select_range(target, cx));
+        self.refresh_find(false, cx); // "n of m" for the new match
+        cx.notify(); // the status bar shows the caret position
     }
 
     fn replace_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {

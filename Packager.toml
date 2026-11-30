@@ -3,7 +3,7 @@
 # or by hand:  cargo packager --release --formats <nsis,wix | deb,appimage | dmg,app>
 name = "falcon-editor"
 product-name = "Falcon Editor"
-version = "0.1.0"
+version = "0.2.0"
 identifier = "com.thunderlightsoftware.falconeditor"
 publisher = "Thunderlight Software"
 authors = ["Gary Crean"]

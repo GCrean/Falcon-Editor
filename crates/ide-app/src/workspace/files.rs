@@ -176,7 +176,7 @@ impl Workspace {
         use crate::actions::*;
         let d = |label: &str, action: std::rc::Rc<dyn gpui::Action>| (label.to_string(), MenuAction::Dispatch(action));
         let mut items = Vec::new();
-        if Features::lsp(cx) {
+        if self.lsp_running_for_active(cx) {
             items.push(d("Go to Definition", std::rc::Rc::new(GotoDefinition)));
             items.push(d("Go to Declaration", std::rc::Rc::new(GotoDeclaration)));
             items.push(d("Go to Type Definition", std::rc::Rc::new(GotoTypeDefinition)));
@@ -184,6 +184,25 @@ impl Workspace {
             items.push(d("Find All References", std::rc::Rc::new(FindReferences)));
             items.push((SEPARATOR.to_string(), MenuAction::Refresh));
             items.push(d("Rename Symbol...", std::rc::Rc::new(RenameSymbol)));
+            items.push((SEPARATOR.to_string(), MenuAction::Refresh));
+        }
+        if let Some((document, selection)) = self.format_support(cx) {
+            let selected = self.active_editor().is_some_and(|e| e.read(cx).selection_lsp_range().is_some());
+            if document {
+                items.push(d("Format Document", std::rc::Rc::new(FormatDocument)));
+            }
+            if selection && selected {
+                items.push(d("Format Selection", std::rc::Rc::new(FormatSelection)));
+            }
+            if document || (selection && selected) {
+                items.push((SEPARATOR.to_string(), MenuAction::Refresh));
+            }
+        }
+        if self.active_editor().is_some_and(|e| e.read(cx).has_folds()) {
+            items.push(d("Fold", std::rc::Rc::new(Fold)));
+            items.push(d("Unfold", std::rc::Rc::new(Unfold)));
+            items.push(d("Fold All", std::rc::Rc::new(FoldAll)));
+            items.push(d("Unfold All", std::rc::Rc::new(UnfoldAll)));
             items.push((SEPARATOR.to_string(), MenuAction::Refresh));
         }
         items.push(d("Cut", std::rc::Rc::new(Cut)));
@@ -433,6 +452,47 @@ impl Workspace {
         window.focus(&field.read(cx).focus_handle(cx));
         self.name_prompt = Some(NamePrompt { field, dir: PathBuf::new(), folder: false, error: None, rename: Some((path, line, col)), branch: false, commit: false, rename_path: None });
         cx.notify();
+    }
+
+    /// Format the active file (or, with `selection`, the selected text) with its language server.
+    pub(super) fn format_active(&mut self, selection: bool, cx: &mut Context<Self>) {
+        if !self.require_lsp(cx) {
+            return;
+        }
+        let Some(editor) = self.active_editor() else { return };
+        let (path, range, version) = {
+            let ed = editor.read(cx);
+            (ed.buffer.path().map(Path::to_path_buf), ed.selection_lsp_range(), ed.buffer.version())
+        };
+        let Some(path) = path else {
+            return self.set_status("Save the file to use language features", true, cx);
+        };
+        if selection && range.is_none() {
+            return self.set_status("Select the text to format first", false, cx);
+        }
+        self.flush_lsp(&editor, cx);
+        let what = if selection { "selection" } else { "document" };
+        let Some(task) = self.lsp.read(cx).format(&path, if selection { range } else { None }, cx) else {
+            return self.set_status("No running language server for this file", true, cx);
+        };
+        self.set_status(format!("Formatting {what}..."), false, cx);
+        cx.spawn(async move |this, cx| {
+            let result = Self::flat(task.await);
+            this.update(cx, |this, cx| match result {
+                Err(e) => this.set_status(format!("Format failed: {e}"), true, cx),
+                Ok(edits) if edits.is_empty() => this.set_status(format!("The {what} is already formatted"), false, cx),
+                Ok(edits) => {
+                    // The edits describe the text as it was when they were asked for.
+                    if editor.read(cx).buffer.version() != version {
+                        return this.set_status("The file changed while it was being formatted; run Format again", true, cx);
+                    }
+                    editor.update(cx, |ed, cx| ed.apply_format_edits(&edits, cx));
+                    this.set_status(format!("Formatted the {what}"), false, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn run_rename(&mut self, target: (PathBuf, u32, u32), new_name: String, window: &mut Window, cx: &mut Context<Self>) {

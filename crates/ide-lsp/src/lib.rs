@@ -6,7 +6,7 @@ mod sync;
 mod uri;
 
 pub use client::{
-    Completion, Diagnostic, LanguageService, LspClient, LspError, LspEvent, Location, Severity,
+    decode_semantic_tokens, ColorInfo, Completion, Diagnostic, FoldingRange, FormatOptions, SemanticToken, SemanticTokens, LanguageService, LspClient, LspError, LspEvent, Location, Severity,
 };
 pub use edits::{apply_edits, FileEdits, LspTextEdit};
 pub use sync::DocumentSync;

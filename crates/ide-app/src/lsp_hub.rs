@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui::{Context, Task};
 use ide_core::settings::LspServerConfig;
-use ide_lsp::{ClientState, Completion, Diagnostic, LanguageService, LspClient, LspEvent, Location};
+use ide_lsp::{ClientState, ColorInfo, Completion, Diagnostic, FoldingRange, LanguageService, LspClient, LspEvent, Location, SemanticTokens};
 use ide_transport::{Connection, ProcessSpec};
 use tokio::sync::mpsc;
 
@@ -59,6 +59,17 @@ pub struct LspHub {
     slots: HashMap<String, Slot>,
     docs: HashMap<PathBuf, Doc>,
     pub diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
+    /// Foldable regions and colour literals the servers reported per document.
+    pub folds: HashMap<PathBuf, Vec<FoldingRange>>,
+    pub colors: HashMap<PathBuf, Vec<ColorInfo>>,
+    /// Counts the fold answers received per document. The editor moves its fold ranges along with
+    /// edits right away, so it must adopt each answer once, not re-apply an old one on every redraw.
+    pub fold_rev: HashMap<PathBuf, u64>,
+    /// Semantic tokens per document, tagged like `fold_rev` so an editor adopts each answer once.
+    pub semantic: HashMap<PathBuf, (u64, Arc<SemanticTokens>)>,
+    fold_rev_counter: u64,
+    /// Latest fold/colour request per document, so a slow answer never overwrites a newer one.
+    feature_gen: HashMap<PathBuf, u64>,
     workspace_root: PathBuf,
 }
 
@@ -69,13 +80,36 @@ pub struct ServerStatus {
     pub is_error: bool,
 }
 
+/// The server's `init_options`: nothing, or one JSON object.
+fn parse_init_options(text: &str) -> Result<Option<serde_json::Value>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) if v.is_object() => Ok(Some(v)),
+        Ok(_) => Err("init_options must be a JSON object".to_string()),
+        Err(e) => Err(format!("init_options is not valid JSON: {e}")),
+    }
+}
+
 fn ext_of(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
 impl LspHub {
     pub fn new(workspace_root: PathBuf) -> Self {
-        Self { slots: HashMap::new(), docs: HashMap::new(), diagnostics: HashMap::new(), workspace_root }
+        Self {
+            slots: HashMap::new(),
+            docs: HashMap::new(),
+            diagnostics: HashMap::new(),
+            folds: HashMap::new(),
+            colors: HashMap::new(),
+            fold_rev: HashMap::new(),
+            semantic: HashMap::new(),
+            fold_rev_counter: 0,
+            feature_gen: HashMap::new(),
+            workspace_root,
+        }
     }
 
     pub fn set_workspace_root(&mut self, root: PathBuf) {
@@ -153,6 +187,7 @@ impl LspHub {
             self.ensure_server(key, config, root, cx);
             // If the server is already running, announce the document now.
             self.send_open(path);
+            self.refresh_features(path, cx);
         }
         cx.notify();
     }
@@ -166,7 +201,7 @@ impl LspHub {
         }
     }
 
-    pub fn update_document(&mut self, path: &Path, text: String) {
+    pub fn update_document(&mut self, path: &Path, text: String, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.get_mut(path) else { return };
         doc.text = text;
         if let Some(client) = self.client_for(path) {
@@ -174,11 +209,12 @@ impl LspHub {
             if let Err(e) = client.did_change(path, text) {
                 tracing::warn!("didChange failed: {e}");
             }
+            self.refresh_features(path, cx);
         }
     }
 
-    pub fn save_document(&mut self, path: &Path, text: String) {
-        self.update_document(path, text);
+    pub fn save_document(&mut self, path: &Path, text: String, cx: &mut Context<Self>) {
+        self.update_document(path, text, cx);
         if let (Some(client), Some(doc)) = (self.client_for(path), self.docs.get(path)) {
             let _ = client.did_save(path, &doc.text);
         }
@@ -189,7 +225,108 @@ impl LspHub {
             let _ = client.did_close(path);
         }
         self.docs.remove(path);
-        if self.diagnostics.remove(path).is_some() {
+        self.feature_gen.remove(path);
+        self.fold_rev.remove(path);
+        let had = [
+            self.diagnostics.remove(path).is_some(),
+            self.folds.remove(path).is_some(),
+            self.colors.remove(path).is_some(),
+            self.semantic.remove(path).is_some(),
+        ];
+        if had.contains(&true) {
+            cx.notify();
+        }
+    }
+
+    /// Ask the document's server for its fold ranges, colour literals and semantic tokens (whichever it supports).
+    fn refresh_features(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(client) = self.client_for(path) else { return };
+        let (folding, colors, tokens) = (client.supports_folding(), client.supports_colors(), client.supports_semantic_tokens());
+        if !folding && !colors && !tokens {
+            return;
+        }
+        let generation = {
+            let g = self.feature_gen.entry(path.to_path_buf()).or_insert(0);
+            *g += 1;
+            *g
+        };
+        // A big file's first colours come from a `range` request for its top, ahead of the (slower) full answer.
+        const BIG_FILE_LINES: usize = 1500;
+        const FIRST_WINDOW_LINES: u32 = 300;
+        if tokens
+            && !self.semantic.contains_key(path)
+            && client.supports_semantic_range()
+            && self.docs.get(path).is_some_and(|d| d.text.matches('\n').count() > BIG_FILE_LINES)
+        {
+            let (client, doc, owner) = (client.clone(), path.to_path_buf(), path.to_path_buf());
+            let quick = runtime::spawn(cx, async move { client.semantic_tokens_range(&doc, 0, FIRST_WINDOW_LINES).await.ok() });
+            cx.spawn(async move |this, cx| {
+                let Ok(Some(tokens)) = quick.await else { return };
+                this.update(cx, |hub, cx| hub.on_first_tokens(owner, generation, tokens, cx)).ok();
+            })
+            .detach();
+        }
+        let doc = path.to_path_buf();
+        let task = runtime::spawn(cx, async move {
+            let folds = if folding { client.folding_ranges(&doc).await.ok() } else { None };
+            let colors = if colors { client.document_colors(&doc).await.ok() } else { None };
+            let tokens = if tokens { client.semantic_tokens(&doc).await.ok() } else { None };
+            (folds, colors, tokens)
+        });
+        let path = path.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let Ok((folds, colors, tokens)) = task.await else { return };
+            this.update(cx, |hub, cx| hub.on_features(path, generation, folds, colors, tokens, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// The quick `range` answer for the top of a big file: only used while nothing better is there yet.
+    fn on_first_tokens(&mut self, path: PathBuf, generation: u64, tokens: SemanticTokens, cx: &mut Context<Self>) {
+        if self.feature_gen.get(&path) != Some(&generation) || self.semantic.contains_key(&path) || tokens.tokens.is_empty() {
+            return;
+        }
+        self.fold_rev_counter += 1;
+        self.semantic.insert(path, (self.fold_rev_counter, Arc::new(tokens)));
+        cx.notify();
+    }
+
+    /// `None` means the request failed or was not made: keep what is shown.
+    fn on_features(
+        &mut self,
+        path: PathBuf,
+        generation: u64,
+        folds: Option<Vec<FoldingRange>>,
+        colors: Option<Vec<ColorInfo>>,
+        tokens: Option<SemanticTokens>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.feature_gen.get(&path) != Some(&generation) {
+            return;
+        }
+        let mut changed = false;
+        if let Some(folds) = folds {
+            self.fold_rev_counter += 1;
+            self.fold_rev.insert(path.clone(), self.fold_rev_counter);
+            changed = true;
+            if folds.is_empty() { self.folds.remove(&path); } else { self.folds.insert(path.clone(), folds); }
+        }
+        if let Some(tokens) = tokens {
+            self.fold_rev_counter += 1;
+            changed = true;
+            if tokens.tokens.is_empty() {
+                self.semantic.remove(&path);
+            } else {
+                self.semantic.insert(path.clone(), (self.fold_rev_counter, Arc::new(tokens)));
+            }
+        }
+        if let Some(colors) = colors {
+            if self.colors.get(&path).map_or(!colors.is_empty(), |old| *old != colors) {
+                changed = true;
+                if colors.is_empty() { self.colors.remove(&path); } else { self.colors.insert(path, colors); }
+            }
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -205,6 +342,15 @@ impl LspHub {
         if let Some(old) = self.slots.remove(&key) {
             Self::shutdown_slot(old, cx);
         }
+        let init_options = match parse_init_options(&config.init_options) {
+            Ok(options) => options,
+            Err(e) => {
+                self.log(format!("{}: {e}", config.name));
+                self.slots.insert(key, Slot { config, state: SlotState::Failed(e) });
+                cx.notify();
+                return;
+            }
+        };
         self.slots.insert(key.clone(), Slot { config: config.clone(), state: SlotState::Starting });
         self.log(format!("Starting {} in {}", config.name, root.display()));
 
@@ -223,7 +369,7 @@ impl LspHub {
                 None => Connection::spawn_process(&spec),
             }
             .map_err(|e| e.to_string())?;
-            LspClient::start(conn, &start_root, tx).await.map_err(|e| e.to_string())
+            LspClient::start_with_options(conn, &start_root, tx, init_options).await.map_err(|e| e.to_string())
         });
 
         let event_key = key.clone();
@@ -259,6 +405,7 @@ impl LspHub {
                 let paths: Vec<_> = self.docs.iter().filter(|(_, d)| d.slot.as_deref() == Some(key)).map(|(p, _)| p.clone()).collect();
                 for p in paths {
                     self.send_open(&p);
+                    self.refresh_features(&p, cx);
                 }
             }
             Err(e) => {
@@ -280,6 +427,13 @@ impl LspHub {
                     self.diagnostics.remove(&path);
                 } else {
                     self.diagnostics.insert(path, diagnostics);
+                }
+            }
+            LspEvent::RefreshSemanticTokens => {
+                // Tokens are stale server-side (e.g. indexing finished): ask again for this server's documents.
+                let paths: Vec<_> = self.docs.iter().filter(|(_, d)| d.slot.as_deref() == Some(key)).map(|(p, _)| p.clone()).collect();
+                for p in paths {
+                    self.refresh_features(&p, cx);
                 }
             }
             LspEvent::Log(line) => {
@@ -328,6 +482,10 @@ impl LspHub {
             Self::shutdown_slot(slot, cx);
         }
         self.diagnostics.clear();
+        self.folds.clear();
+        self.colors.clear();
+        self.fold_rev.clear();
+        self.semantic.clear();
         let paths: Vec<_> = self.docs.keys().cloned().collect();
         for path in paths {
             let text = self.docs[&path].text.clone();
@@ -392,6 +550,28 @@ impl LspHub {
         let client = self.client_for(path)?;
         let path = path.to_path_buf();
         Some(runtime::spawn(cx, async move { client.rename(&path, line, col, &new_name).await.map_err(|e| e.to_string()) }))
+    }
+
+    /// What the running server of `path` can format: (whole document, a selection). `None` when no server is
+    /// running for the file.
+    pub fn format_support(&self, path: &Path) -> Option<(bool, bool)> {
+        let client = self.client_for(path)?;
+        Some((client.supports_formatting(), client.supports_range_formatting()))
+    }
+
+    /// Format the whole document, or `range` = (start line, start column, end line, end column) of it.
+    pub fn format(&self, path: &Path, range: Option<(u32, u32, u32, u32)>, cx: &gpui::App) -> Option<Task<anyhow::Result<Result<Vec<ide_lsp::LspTextEdit>, String>>>> {
+        let client = self.client_for(path)?;
+        let path = path.to_path_buf();
+        let editor = &SettingsStore::get(cx).editor;
+        let options = ide_lsp::FormatOptions { tab_size: editor.tab_width.max(1) as u32, insert_spaces: editor.insert_spaces };
+        Some(runtime::spawn(cx, async move {
+            let edits = match range {
+                Some(range) => client.format_range(&path, range, options).await,
+                None => client.format_document(&path, options).await,
+            };
+            edits.map_err(|e| e.to_string())
+        }))
     }
 
     pub fn completion(&self, path: &Path, line: u32, col: u32, cx: &gpui::App) -> Option<Task<anyhow::Result<Result<Vec<Completion>, String>>>> {

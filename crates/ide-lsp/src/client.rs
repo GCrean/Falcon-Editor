@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::sync::DocumentSync;
 use crate::uri::{path_to_uri, uri_to_path};
-use crate::ClientState;
+use crate::{ClientState, LspTextEdit};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const INIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -34,6 +34,8 @@ pub enum LspError {
     Protocol(String),
     #[error("{0} cannot be sent to a language server (needs an absolute path)")]
     BadPath(PathBuf),
+    #[error("the language server does not support {0}")]
+    Unsupported(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,9 +75,144 @@ pub struct Completion {
     pub replace: Option<(u32, u32, u32, u32)>,
 }
 
+/// A foldable region: `start_line..=end_line` (0-based). With whole-line folding the first line stays
+/// visible and the rest collapses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldingRange {
+    pub start_line: u32,
+    pub end_line: u32,
+    /// `comment`, `imports`, `region` or nothing.
+    pub kind: Option<String>,
+}
+
+/// A colour literal found in a document, with LSP-native (0-based, UTF-16) positions and channels in `0.0..=1.0`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorInfo {
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+    pub alpha: f32,
+}
+
+/// One semantic token with LSP-native positions: 0-based line, UTF-16 start column and length. `token_type`
+/// indexes [`SemanticTokens::types`]; `modifiers` is a bit set over [`SemanticTokens::modifiers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemanticToken {
+    pub line: u32,
+    pub start: u32,
+    pub length: u32,
+    pub token_type: u32,
+    pub modifiers: u32,
+}
+
+/// The semantic tokens of a document, ordered by position, with the server's legend.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SemanticTokens {
+    pub types: Vec<String>,
+    pub modifiers: Vec<String>,
+    pub tokens: Vec<SemanticToken>,
+}
+
+/// Decode the `relative` token encoding: five integers per token (line delta, start delta - relative to the
+/// previous token when on the same line - length, type, modifiers). A trailing partial group is ignored.
+pub fn decode_semantic_tokens(data: &[u32]) -> Vec<SemanticToken> {
+    let (mut line, mut start) = (0u32, 0u32);
+    data.chunks_exact(5)
+        .map(|c| {
+            line = line.saturating_add(c[0]);
+            start = if c[0] == 0 { start.saturating_add(c[1]) } else { c[1] };
+            SemanticToken { line, start, length: c[2], token_type: c[3], modifiers: c[4] }
+        })
+        .collect()
+}
+
+/// How the server should lay text out when formatting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatOptions {
+    pub tab_size: u32,
+    pub insert_spaces: bool,
+}
+
+impl FormatOptions {
+    fn to_json(self) -> Value {
+        json!({"tabSize": self.tab_size, "insertSpaces": self.insert_spaces})
+    }
+}
+
+/// What the server offers for `textDocument/semanticTokens`.
+#[derive(Clone, Debug)]
+struct SemanticSupport {
+    types: Vec<String>,
+    modifiers: Vec<String>,
+    full: bool,
+    delta: bool,
+    range: bool,
+}
+
+/// One edit of the flat token array in a `full/delta` answer: replace `delete_count` integers at `start`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SemanticEdit {
+    start: usize,
+    delete_count: usize,
+    data: Vec<u32>,
+}
+
+fn parse_semantic_edits(edits: &[Value]) -> Vec<SemanticEdit> {
+    edits
+        .iter()
+        .map(|e| SemanticEdit {
+            start: e.get("start").and_then(Value::as_u64).unwrap_or(0) as usize,
+            delete_count: e.get("deleteCount").and_then(Value::as_u64).unwrap_or(0) as usize,
+            data: e.get("data").and_then(Value::as_array).map(|a| a.iter().filter_map(|n| n.as_u64().map(|n| n as u32)).collect()).unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Apply a delta to the previous token array. The edits all refer to the array as it was, so they are
+/// applied from the back. `false` (nothing changed) when an edit does not fit.
+fn apply_semantic_edits(data: &mut Vec<u32>, mut edits: Vec<SemanticEdit>) -> bool {
+    if edits.iter().any(|e| e.start.saturating_add(e.delete_count) > data.len()) {
+        return false;
+    }
+    edits.sort_by(|a, b| b.start.cmp(&a.start));
+    for e in edits {
+        data.splice(e.start..e.start + e.delete_count, e.data);
+    }
+    true
+}
+
+/// The `data` of a `SemanticTokens` answer (`null` and a missing field are no tokens).
+fn token_data(answer: &Value) -> Result<Vec<u32>, LspError> {
+    match answer.get("data") {
+        Some(d) => serde_json::from_value(d.clone()).map_err(|e| LspError::Protocol(e.to_string())),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn text_edits(answer: Value) -> Result<Vec<LspTextEdit>, LspError> {
+    let list: Option<Vec<lsp_types::TextEdit>> = serde_json::from_value(answer).map_err(|e| LspError::Protocol(e.to_string()))?;
+    Ok(list
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| LspTextEdit {
+            start_line: e.range.start.line,
+            start_col: e.range.start.character,
+            end_line: e.range.end.line,
+            end_col: e.range.end.character,
+            new_text: e.new_text,
+        })
+        .collect())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum LspEvent {
     Diagnostics { path: PathBuf, diagnostics: Vec<Diagnostic> },
+    /// The server's semantic tokens changed (`workspace/semanticTokens/refresh`): ask for them again.
+    RefreshSemanticTokens,
     Log(String),
     State(ClientState),
 }
@@ -98,9 +235,20 @@ struct Shared {
     next_id: AtomicI64,
     root_uri: String,
     root_name: String,
+    /// The server's `init_options`, also what it gets when it asks for `workspace/configuration`.
+    settings: Option<Value>,
 }
 
 impl Shared {
+    /// The part of the configured options a `workspace/configuration` item asks for (`a.b` walks into objects).
+    fn configuration_for(&self, section: Option<&str>) -> Value {
+        let Some(settings) = &self.settings else { return Value::Null };
+        match section.filter(|s| !s.is_empty()) {
+            None => settings.clone(),
+            Some(path) => path.split('.').try_fold(settings, |v, key| v.get(key)).cloned().unwrap_or(Value::Null),
+        }
+    }
+
     fn send(&self, v: Value) -> Result<(), LspError> {
         let bytes = serde_json::to_vec(&v).map_err(|e| LspError::Protocol(e.to_string()))?;
         self.tx.send(bytes).map_err(|_| LspError::Disconnected)
@@ -162,8 +310,8 @@ impl Shared {
     fn handle_server_request(&self, id: Value, method: &str, params: Value) {
         let result = match method {
             "workspace/configuration" => {
-                let n = params.get("items").and_then(Value::as_array).map_or(0, Vec::len);
-                Ok(Value::Array(vec![Value::Null; n]))
+                let items = params.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+                Ok(Value::Array(items.iter().map(|i| self.configuration_for(i.get("section").and_then(Value::as_str))).collect()))
             }
             "workspace/workspaceFolders" => Ok(json!([{"uri": self.root_uri, "name": self.root_name}])),
             "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create"
@@ -173,6 +321,10 @@ impl Shared {
                 } else {
                     Ok(Value::Null)
                 }
+            }
+            "workspace/semanticTokens/refresh" => {
+                let _ = self.events.send(LspEvent::RefreshSemanticTokens);
+                Ok(Value::Null)
             }
             "workspace/applyEdit" => Ok(json!({"applied": false, "failureReason": "not supported by this client"})),
             other => Err((-32601, format!("method not found: {other}"))),
@@ -255,13 +407,31 @@ pub struct LspClient {
     docs: Mutex<DocumentSync>,
     sync_kind: TextDocumentSyncKind,
     save_includes_text: bool,
+    folding: bool,
+    colors: bool,
+    semantic: Option<SemanticSupport>,
+    formatting: bool,
+    range_formatting: bool,
+    /// Per document: the result id and flat token array of the last answer, for `full/delta`.
+    token_cache: Mutex<HashMap<String, (String, Vec<u32>)>>,
     conn: Mutex<Connection>,
 }
 
 impl LspClient {
     /// Perform the `initialize` / `initialized` handshake over `conn`. Events (diagnostics, logs,
     /// state changes) are delivered on `events`.
-    pub async fn start(mut conn: Connection, root: &Path, events: mpsc::UnboundedSender<LspEvent>) -> Result<Arc<LspClient>, LspError> {
+    pub async fn start(conn: Connection, root: &Path, events: mpsc::UnboundedSender<LspEvent>) -> Result<Arc<LspClient>, LspError> {
+        Self::start_with_options(conn, root, events, None).await
+    }
+
+    /// Like [`LspClient::start`], handing the server `init_options` as `initializationOptions` (and as the answer
+    /// to its `workspace/configuration` requests).
+    pub async fn start_with_options(
+        mut conn: Connection,
+        root: &Path,
+        events: mpsc::UnboundedSender<LspEvent>,
+        init_options: Option<Value>,
+    ) -> Result<Arc<LspClient>, LspError> {
         let root_uri = path_to_uri(root).ok_or_else(|| LspError::BadPath(root.to_path_buf()))?;
         let root_name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "workspace".into());
         let shared = Arc::new(Shared {
@@ -272,6 +442,7 @@ impl LspClient {
             next_id: AtomicI64::new(1),
             root_uri: root_uri.as_str().to_string(),
             root_name: root_name.clone(),
+            settings: init_options.clone(),
         });
 
         let mut incoming = conn.take_incoming();
@@ -291,13 +462,13 @@ impl LspClient {
             }
         });
 
-        let params = json!({
+        let mut params = json!({
             "processId": std::process::id(),
             "clientInfo": {"name": "falcon-editor", "version": env!("CARGO_PKG_VERSION")},
             "rootUri": shared.root_uri,
             "workspaceFolders": [{"uri": shared.root_uri, "name": root_name}],
             "capabilities": {
-                "workspace": {"workspaceFolders": true, "configuration": true},
+                "workspace": {"workspaceFolders": true, "configuration": true, "semanticTokens": {"refreshSupport": true}},
                 "textDocument": {
                     "synchronization": {"didSave": true, "dynamicRegistration": false},
                     "publishDiagnostics": {"relatedInformation": false},
@@ -307,12 +478,35 @@ impl LspClient {
                     "typeDefinition": {"linkSupport": true},
                     "implementation": {"linkSupport": true},
                     "references": {},
+                    "formatting": {"dynamicRegistration": false},
+                    "rangeFormatting": {"dynamicRegistration": false},
+                    "foldingRange": {"dynamicRegistration": false, "lineFoldingOnly": true, "rangeLimit": 5000},
+                    "colorProvider": {"dynamicRegistration": false},
+                    "semanticTokens": {
+                        "dynamicRegistration": false,
+                        "requests": {"range": true, "full": {"delta": true}},
+                        "tokenTypes": [
+                            "namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable",
+                            "property", "enumMember", "event", "function", "method", "macro", "keyword", "modifier", "comment",
+                            "string", "number", "regexp", "operator", "decorator"
+                        ],
+                        "tokenModifiers": [
+                            "declaration", "definition", "readonly", "static", "deprecated", "abstract", "async", "modification",
+                            "documentation", "defaultLibrary"
+                        ],
+                        "formats": ["relative"],
+                        "overlappingTokenSupport": false,
+                        "multilineTokenSupport": false
+                    },
                     "rename": {"prepareSupport": false},
                     "completion": {"completionItem": {"snippetSupport": false, "documentationFormat": ["plaintext"]}}
                 },
                 "general": {"positionEncodings": ["utf-16"]}
             }
         });
+        if let Some(options) = init_options {
+            params["initializationOptions"] = options;
+        }
         let init = match shared.request("initialize", params, INIT_TIMEOUT).await {
             Ok(v) => v,
             Err(e) => {
@@ -320,6 +514,23 @@ impl LspClient {
                 return Err(e);
             }
         };
+        // A provider is on when it is `true` or an options/registration object.
+        let provides = |name: &str| init.pointer(&format!("/capabilities/{name}")).is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+        let (folding, colors) = (provides("foldingRangeProvider"), provides("colorProvider"));
+        let names = |path: &str| -> Vec<String> {
+            init.pointer(path).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        };
+        let on = |v: Option<&Value>| v.is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
+        let tokens = |path: &str| init.pointer(&format!("/capabilities/semanticTokensProvider{path}"));
+        let semantic = tokens("").filter(|v| v.is_object()).map(|_| SemanticSupport {
+            types: names("/capabilities/semanticTokensProvider/legend/tokenTypes"),
+            modifiers: names("/capabilities/semanticTokensProvider/legend/tokenModifiers"),
+            full: on(tokens("/full")),
+            delta: tokens("/full/delta") == Some(&Value::Bool(true)),
+            range: on(tokens("/range")),
+        });
+        let semantic = semantic.filter(|s| s.full || s.range);
+        let (formatting, range_formatting) = (provides("documentFormattingProvider"), provides("documentRangeFormattingProvider"));
         let result: InitializeResult = serde_json::from_value(init).map_err(|e| {
             conn.kill();
             LspError::Protocol(format!("bad initialize result: {e}"))
@@ -335,11 +546,49 @@ impl LspClient {
             ),
             None => (TextDocumentSyncKind::NONE, false),
         };
-        Ok(Arc::new(LspClient { shared, docs: Mutex::new(DocumentSync::default()), sync_kind, save_includes_text, conn: Mutex::new(conn) }))
+        Ok(Arc::new(LspClient { shared, docs: Mutex::new(DocumentSync::default()), sync_kind, save_includes_text,
+            folding,
+            colors,
+            semantic,
+            formatting,
+            range_formatting,
+            token_cache: Mutex::new(HashMap::new()),
+            conn: Mutex::new(conn),
+        }))
     }
 
     pub fn state(&self) -> ClientState {
         self.shared.state()
+    }
+
+    /// Whether the server answers `textDocument/foldingRange`.
+    pub fn supports_folding(&self) -> bool {
+        self.folding
+    }
+
+    /// Whether the server answers `textDocument/documentColor`.
+    pub fn supports_colors(&self) -> bool {
+        self.colors
+    }
+
+    /// Whether the server answers `textDocument/semanticTokens/full`.
+    pub fn supports_semantic_tokens(&self) -> bool {
+        self.semantic.is_some()
+    }
+
+    /// Whether the server answers `textDocument/semanticTokens/range`.
+    pub fn supports_semantic_range(&self) -> bool {
+        self.semantic.as_ref().is_some_and(|s| s.range)
+    }
+
+    /// Whether the server answers `textDocument/formatting`.
+    pub fn supports_formatting(&self) -> bool {
+        self.formatting
+    }
+
+    /// Whether the server answers `textDocument/rangeFormatting`.
+    pub fn supports_range_formatting(&self) -> bool {
+        self.range_formatting
     }
 
     fn docs(&self) -> std::sync::MutexGuard<'_, DocumentSync> {
@@ -355,6 +604,7 @@ impl LspClient {
         let Some(version) = self.docs().open(uri.as_str()) else {
             return self.did_change(path, text); // already open: treat as a content update
         };
+        self.token_cache().remove(uri.as_str());
         self.docs().set_text(uri.as_str(), text);
         self.shared.notify(
             "textDocument/didOpen",
@@ -410,6 +660,7 @@ impl LspClient {
         if !self.docs().close(uri.as_str()) {
             return Ok(());
         }
+        self.token_cache().remove(uri.as_str());
         self.shared.notify("textDocument/didClose", json!({"textDocument": {"uri": uri.as_str()}}))
     }
 
@@ -511,6 +762,141 @@ impl LspClient {
 
     pub async fn implementation(&self, path: &Path, line: u32, col: u32) -> Result<Vec<Location>, LspError> {
         self.goto_like("textDocument/implementation", path, line, col).await
+    }
+
+    /// `textDocument/foldingRange`. Ranges that do not span at least two lines are dropped.
+    pub async fn folding_ranges(&self, path: &Path) -> Result<Vec<FoldingRange>, LspError> {
+        let params = json!({"textDocument": {"uri": Self::doc_uri(path)?.as_str()}});
+        let v = self.shared.request("textDocument/foldingRange", params, REQUEST_TIMEOUT).await?;
+        let list: Option<Vec<lsp_types::FoldingRange>> = serde_json::from_value(v).map_err(|e| LspError::Protocol(e.to_string()))?;
+        Ok(list
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.end_line > r.start_line)
+            .map(|r| FoldingRange {
+                start_line: r.start_line,
+                end_line: r.end_line,
+                kind: r.kind.map(|k| match k {
+                    lsp_types::FoldingRangeKind::Comment => "comment".to_string(),
+                    lsp_types::FoldingRangeKind::Imports => "imports".to_string(),
+                    lsp_types::FoldingRangeKind::Region => "region".to_string(),
+                }),
+            })
+            .collect())
+    }
+
+    /// The semantic tokens of the whole document: `full/delta` against the previous answer when the server
+    /// supports it, else `full`, else (a range-only server) one `range` request over the entire document.
+    pub async fn semantic_tokens(&self, path: &Path) -> Result<SemanticTokens, LspError> {
+        let Some(support) = self.semantic.clone() else { return Ok(SemanticTokens::default()) };
+        let uri = Self::doc_uri(path)?.as_str().to_string();
+        if !support.full {
+            let lines = self.docs().line_count(&uri).unwrap_or(0) as u32;
+            return self.semantic_tokens_range(path, 0, lines.saturating_add(1)).await;
+        }
+        let previous = if support.delta { self.token_cache().get(&uri).cloned() } else { None };
+        let data = match previous {
+            Some((result_id, mut old)) => {
+                let params = json!({"textDocument": {"uri": uri}, "previousResultId": result_id});
+                match self.shared.request("textDocument/semanticTokens/full/delta", params, REQUEST_TIMEOUT).await {
+                    Ok(v) => match v.get("edits").and_then(Value::as_array) {
+                        // A delta: edits to the previous flat array.
+                        Some(edits) if apply_semantic_edits(&mut old, parse_semantic_edits(edits)) => {
+                            self.remember_tokens(&uri, v.get("resultId"), &old);
+                            old
+                        }
+                        // The server sent whole tokens instead (allowed), or a delta that does not fit: start over.
+                        Some(_) => self.fetch_full_tokens(&uri).await?,
+                        None => self.store_tokens(&uri, &v)?,
+                    },
+                    // The server no longer knows the result id: ask for everything.
+                    Err(LspError::Server { .. }) => self.fetch_full_tokens(&uri).await?,
+                    Err(e) => return Err(e),
+                }
+            }
+            None => self.fetch_full_tokens(&uri).await?,
+        };
+        Ok(SemanticTokens { types: support.types.clone(), modifiers: support.modifiers.clone(), tokens: decode_semantic_tokens(&data) })
+    }
+
+    /// `textDocument/semanticTokens/range` for lines `start_line..end_line`: quick colours for a window of a big file.
+    pub async fn semantic_tokens_range(&self, path: &Path, start_line: u32, end_line: u32) -> Result<SemanticTokens, LspError> {
+        let Some(support) = self.semantic.clone().filter(|s| s.range) else { return Ok(SemanticTokens::default()) };
+        let params = json!({
+            "textDocument": {"uri": Self::doc_uri(path)?.as_str()},
+            "range": {"start": {"line": start_line, "character": 0}, "end": {"line": end_line, "character": 0}},
+        });
+        let v = self.shared.request("textDocument/semanticTokens/range", params, REQUEST_TIMEOUT).await?;
+        Ok(SemanticTokens { types: support.types.clone(), modifiers: support.modifiers.clone(), tokens: decode_semantic_tokens(&token_data(&v)?) })
+    }
+
+    fn token_cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, Vec<u32>)>> {
+        self.token_cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keep the answer for the next `full/delta` request (only when the server gave a result id).
+    fn remember_tokens(&self, uri: &str, result_id: Option<&Value>, data: &[u32]) {
+        match result_id.and_then(Value::as_str) {
+            Some(id) => self.token_cache().insert(uri.to_string(), (id.to_string(), data.to_vec())),
+            None => self.token_cache().remove(uri),
+        };
+    }
+
+    fn store_tokens(&self, uri: &str, answer: &Value) -> Result<Vec<u32>, LspError> {
+        let data = token_data(answer)?;
+        self.remember_tokens(uri, answer.get("resultId"), &data);
+        Ok(data)
+    }
+
+    async fn fetch_full_tokens(&self, uri: &str) -> Result<Vec<u32>, LspError> {
+        let v = self.shared.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}), REQUEST_TIMEOUT).await?;
+        self.store_tokens(uri, &v)
+    }
+
+    /// `textDocument/formatting`: the edits that format the whole document.
+    pub async fn format_document(&self, path: &Path, options: FormatOptions) -> Result<Vec<LspTextEdit>, LspError> {
+        if !self.formatting {
+            return Err(LspError::Unsupported("formatting"));
+        }
+        let params = json!({"textDocument": {"uri": Self::doc_uri(path)?.as_str()}, "options": options.to_json()});
+        let v = self.shared.request("textDocument/formatting", params, REQUEST_TIMEOUT).await?;
+        text_edits(v)
+    }
+
+    /// `textDocument/rangeFormatting`: the edits that format `range` = (start line, start column, end line, end column).
+    pub async fn format_range(&self, path: &Path, range: (u32, u32, u32, u32), options: FormatOptions) -> Result<Vec<LspTextEdit>, LspError> {
+        if !self.range_formatting {
+            return Err(LspError::Unsupported("formatting a selection"));
+        }
+        let (sl, sc, el, ec) = range;
+        let params = json!({
+            "textDocument": {"uri": Self::doc_uri(path)?.as_str()},
+            "range": {"start": {"line": sl, "character": sc}, "end": {"line": el, "character": ec}},
+            "options": options.to_json(),
+        });
+        let v = self.shared.request("textDocument/rangeFormatting", params, REQUEST_TIMEOUT).await?;
+        text_edits(v)
+    }
+
+    /// `textDocument/documentColor`: the colour literals of the document.
+    pub async fn document_colors(&self, path: &Path) -> Result<Vec<ColorInfo>, LspError> {
+        let params = json!({"textDocument": {"uri": Self::doc_uri(path)?.as_str()}});
+        let v = self.shared.request("textDocument/documentColor", params, REQUEST_TIMEOUT).await?;
+        let list: Option<Vec<lsp_types::ColorInformation>> = serde_json::from_value(v).map_err(|e| LspError::Protocol(e.to_string()))?;
+        Ok(list
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| ColorInfo {
+                start_line: c.range.start.line,
+                start_col: c.range.start.character,
+                end_line: c.range.end.line,
+                end_col: c.range.end.character,
+                red: c.color.red,
+                green: c.color.green,
+                blue: c.color.blue,
+                alpha: c.color.alpha,
+            })
+            .collect())
     }
 
     pub async fn references(&self, path: &Path, line: u32, col: u32) -> Result<Vec<Location>, LspError> {
@@ -741,6 +1127,62 @@ mod tests {
         client.shutdown().await;
         assert_eq!(client.state(), ClientState::Stopped);
         client.shutdown().await; // idempotent
+    }
+
+    #[test]
+    fn semantic_tokens_decode_relative_positions() {
+        // line 0: tokens at 2 and 2+5; line 3: a token at 4 (absolute, the previous start is not added); trailing junk ignored
+        let data = [0, 2, 3, 1, 0, 0, 5, 4, 2, 3, 3, 4, 1, 0, 1, 7, 7];
+        let t = decode_semantic_tokens(&data);
+        assert_eq!(
+            t,
+            [
+                SemanticToken { line: 0, start: 2, length: 3, token_type: 1, modifiers: 0 },
+                SemanticToken { line: 0, start: 7, length: 4, token_type: 2, modifiers: 3 },
+                SemanticToken { line: 3, start: 4, length: 1, token_type: 0, modifiers: 1 },
+            ]
+        );
+        assert!(decode_semantic_tokens(&[]).is_empty());
+    }
+
+    #[test]
+    fn semantic_deltas_apply_from_the_back_and_bad_ones_are_refused() {
+        let mut data = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        // Both edits refer to the original array: replace [1,2) and delete [5,8) while inserting nothing.
+        let edits = vec![
+            SemanticEdit { start: 5, delete_count: 3, data: vec![] },
+            SemanticEdit { start: 1, delete_count: 1, data: vec![20, 21] },
+        ];
+        assert!(apply_semantic_edits(&mut data, edits));
+        assert_eq!(data, [1, 20, 21, 3, 4, 5, 9, 10]);
+        // An insertion at the end, and an edit past the end that must leave the data alone.
+        assert!(apply_semantic_edits(&mut data, vec![SemanticEdit { start: 8, delete_count: 0, data: vec![0, 0, 0, 0, 0] }]));
+        assert_eq!(data.len(), 13);
+        let before = data.clone();
+        assert!(!apply_semantic_edits(&mut data, vec![SemanticEdit { start: 12, delete_count: 5, data: vec![] }]));
+        assert_eq!(data, before);
+        let parsed = parse_semantic_edits(&[json!({"start": 2, "deleteCount": 1, "data": [7, 8]}), json!({"start": 0, "deleteCount": 0})]);
+        assert_eq!(parsed, [SemanticEdit { start: 2, delete_count: 1, data: vec![7, 8] }, SemanticEdit { start: 0, delete_count: 0, data: vec![] }]);
+    }
+
+    #[test]
+    fn configuration_sections_walk_into_the_init_options() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (out, _out_rx) = mpsc::unbounded_channel();
+        let shared = Shared {
+            tx: out,
+            pending: Mutex::new(HashMap::new()),
+            state: Mutex::new(ClientState::Ready),
+            events: tx,
+            next_id: AtomicI64::new(1),
+            root_uri: String::new(),
+            root_name: String::new(),
+            settings: Some(json!({"gopls": {"semanticTokens": true}, "flat": 1})),
+        };
+        assert_eq!(shared.configuration_for(Some("gopls.semanticTokens")), json!(true));
+        assert_eq!(shared.configuration_for(Some("gopls")), json!({"semanticTokens": true}));
+        assert_eq!(shared.configuration_for(Some("nope.deeper")), Value::Null);
+        assert_eq!(shared.configuration_for(None), json!({"gopls": {"semanticTokens": true}, "flat": 1}));
     }
 
     #[test]

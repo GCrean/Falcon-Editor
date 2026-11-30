@@ -2,6 +2,7 @@
 pub mod buffer;
 pub mod error;
 pub mod filetree;
+pub mod fold;
 pub mod sandbox;
 pub mod search;
 pub mod settings;
