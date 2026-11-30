@@ -115,9 +115,14 @@ impl Workspace {
                     (e.title(), e.buffer.is_dirty(), Icon::FileText, theme::file_color(&ext))
                 }
                 Tab::Settings(_) => ("Settings".to_string(), false, Icon::Sliders, theme::TEXT_MUTED()),
+                Tab::Preview(p) => {
+                    let path = &p.read(cx).path;
+                    let ext = path.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                    (path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), false, Icon::PanelRight, theme::file_color(&ext))
+                }
             };
             let themed = match tab {
-                Tab::Editor(_) => crate::icon_theme::IconStore::icon(cx, &title, false, false),
+                Tab::Editor(_) | Tab::Preview(_) => crate::icon_theme::IconStore::icon(cx, &title, false, false),
                 Tab::Settings(_) => None,
             };
             let active = ix == self.active;
@@ -507,7 +512,7 @@ impl Workspace {
                                 .gap(px(10.))
                                 .text_size(px(11.5))
                                 .hover(|s| s.bg(c(theme::BG_HOVER())).cursor_pointer())
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.show_panel(if Features::lsp(cx) { BottomPanel::Problems } else { BottomPanel::Build }, cx)))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.show_panel(if this.lsp_available_for_active(cx) { BottomPanel::Problems } else { BottomPanel::Build }, cx)))
                                 .child(
                                     div().flex().items_center().gap(px(4.))
                                         .child(icon_sized(Icon::Alert, px(12.)).text_color(c(if errors > 0 { theme::ERROR() } else { theme::TEXT_FAINT() })))

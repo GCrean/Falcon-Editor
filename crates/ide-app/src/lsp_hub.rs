@@ -89,7 +89,7 @@ impl LspHub {
             .iter()
             .find(|c| {
                 c.enabled
-                    && !c.command.trim().is_empty()
+                    && !(c.command.trim().is_empty() && c.port.is_none())
                     && c.extensions.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext))
             })
             .cloned()

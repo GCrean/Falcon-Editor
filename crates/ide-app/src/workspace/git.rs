@@ -64,10 +64,24 @@ impl Workspace {
             editor.update(cx, |ed, cx| ed.set_git_base(None, cx));
         }
         let root = self.tree.root().to_path_buf();
-        let found = cx.background_executor().spawn(async move { Repo::discover(&root) });
+        self.git_search += 1;
+        let search = self.git_search;
+        // Only a folder that is itself a repository (its top level) has Git features; a folder that merely
+        // lies inside some parent repository does not.
+        let found = cx.background_executor().spawn(async move {
+            let repo = Repo::discover(&root)?;
+            let same = match (std::fs::canonicalize(repo.root()), std::fs::canonicalize(&root)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+            same.then_some(repo)
+        });
         cx.spawn(async move |this, cx| {
             let repo = found.await;
             this.update(cx, |this, cx| {
+                if this.git_search != search {
+                    return;
+                }
                 this.repo = repo;
                 this.refresh_git(cx);
                 cx.notify();

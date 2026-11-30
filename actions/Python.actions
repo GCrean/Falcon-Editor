@@ -1,0 +1,34 @@
+# Python. Language server: pip install pyright. Debugger: pip install debugpy.
+name = "Python"
+extensions = ["py", "pyi", "pyw"]
+
+[lsp]
+name = "pyright"
+command = "pyright-langserver"
+args = ["--stdio"]
+language_id = "python"
+root_markers = ["pyproject.toml", "setup.py", "requirements.txt"]
+
+[dap]
+name = "debugpy"
+command = "python"
+args = ["-m", "debugpy.adapter"]
+adapter_type = "python"
+launch_defaults = '{"program":"{file}","cwd":"{dir}","console":"internalConsole"}'
+
+[[action]]
+id = "run"
+label = "Run File"
+menu = "Run"
+shortcut = "secondary-shift-r"
+command = "python"
+args = ["{file}"]
+cwd = "{dir}"
+
+[[action]]
+id = "test"
+label = "Run Tests (pytest)"
+menu = "Build"
+command = "python"
+args = ["-m", "pytest"]
+cwd = "{project_root}"

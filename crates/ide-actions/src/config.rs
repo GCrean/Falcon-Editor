@@ -81,11 +81,13 @@ pub struct BspSpec {
     pub root_markers: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Connect over TCP to `127.0.0.1:<port>` instead of using stdio (`{port}` in args is replaced).
+    pub port: Option<u16>,
 }
 
 impl Default for BspSpec {
     fn default() -> Self {
-        Self { name: String::new(), enabled: true, command: String::new(), args: Vec::new(), root_markers: Vec::new(), env: BTreeMap::new() }
+        Self { name: String::new(), enabled: true, command: String::new(), args: Vec::new(), root_markers: Vec::new(), env: BTreeMap::new(), port: None }
     }
 }
 
@@ -111,11 +113,15 @@ pub struct PspSpec {
     /// Connect to this Unix domain socket or Windows named pipe instead of using stdio (`{pipe}` in args is replaced).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub pipe: String,
+    /// The editor renders files of this type itself in its embedded web view (HTML, SVG and common image
+    /// formats); no server program is needed. A command, port or pipe may still be given in addition.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
 }
 
 impl Default for PspSpec {
     fn default() -> Self {
-        Self { name: String::new(), enabled: true, command: String::new(), args: Vec::new(), root_markers: Vec::new(), env: BTreeMap::new(), format: String::new(), port: None, pipe: String::new() }
+        Self { name: String::new(), enabled: true, command: String::new(), args: Vec::new(), root_markers: Vec::new(), env: BTreeMap::new(), format: String::new(), port: None, pipe: String::new(), internal: false }
     }
 }
 
@@ -295,15 +301,15 @@ impl ActionSet {
             }
             let mut bsp = raw.bsp.clone();
             if let Some(b) = &bsp {
-                if b.command.trim().is_empty() {
-                    set.issues.push(format!("{}: [bsp] needs a command", path.display()));
+                if b.command.trim().is_empty() && b.port.is_none() {
+                    set.issues.push(format!("{}: [bsp] needs a command (or a port)", path.display()));
                     bsp = None;
                 }
             }
             let mut psp = raw.psp.clone();
             if let Some(p) = &psp {
-                if p.command.trim().is_empty() && p.port.is_none() && p.pipe.trim().is_empty() {
-                    set.issues.push(format!("{}: [psp] needs a command (or a port or a pipe)", path.display()));
+                if p.command.trim().is_empty() && p.port.is_none() && p.pipe.trim().is_empty() && !p.internal {
+                    set.issues.push(format!("{}: [psp] needs a command (or a port, a pipe or internal = true)", path.display()));
                     psp = None;
                 } else if !p.format.trim().is_empty() && !matches!(p.format.trim().to_ascii_lowercase().as_str(), "html" | "svg" | "png" | "rgba") {
                     set.issues.push(format!("{}: [psp] format must be html, svg, png or rgba", path.display()));
@@ -522,6 +528,9 @@ command='two'
         assert_eq!(set.issues.len(), 2, "{:?}", set.issues);
         let psp = set.psp_servers();
         assert_eq!(psp.len(), 3);
+        std::fs::write(dir.join("Inner.actions"), "extensions=['htm']\n[psp]\ninternal=true\n").unwrap();
+        let reloaded = ActionSet::load(&dir);
+        assert!(reloaded.psp_servers().iter().any(|d| d.spec.internal && d.extensions == ["htm"]), "{:?}", reloaded.issues);
         assert!(psp.iter().any(|d| d.spec.port == Some(7001)) && psp.iter().any(|d| d.spec.pipe == "/tmp/psp.sock"));
         assert_eq!((psp[0].spec.name.as_str(), psp[0].spec.args.clone(), psp[0].spec.format.as_str()), ("dsl-preview", vec!["--stdio".to_string()], "SVG"));
         assert!(psp[0].extensions.iter().any(|e| e == "dsx"));

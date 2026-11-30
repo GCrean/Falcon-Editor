@@ -23,6 +23,51 @@ pub(super) enum MenuCmd {
     Recent,
 }
 
+/// Which drop-down a title of the menu bar opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MenuKind {
+    File,
+    Edit,
+    Git,
+    Run,
+    /// The n-th menu named by file-type actions (index into `action_menus().0`).
+    Custom(usize),
+    Help,
+}
+
+/// The built-in menu (other than Run) an action's `menu` name refers to, if there is one. Git only exists
+/// inside a repository.
+fn builtin_menu(name: &str, has_repo: bool) -> Option<MenuKind> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "file" => Some(MenuKind::File),
+        "edit" => Some(MenuKind::Edit),
+        "git" if has_repo => Some(MenuKind::Git),
+        "help" => Some(MenuKind::Help),
+        _ => None,
+    }
+}
+
+/// The menu bar: File, Edit, (Git,) Run, then a menu for every action menu name that is not a built-in
+/// one, and Help last. A menu an action file names that does not exist yet is created immediately before
+/// Help; actions naming an existing menu are added to it instead.
+fn layout_menus(has_repo: bool, show_run: bool, action_menu_names: &[String]) -> Vec<(String, MenuKind)> {
+    let mut menus = vec![("File".to_string(), MenuKind::File), ("Edit".to_string(), MenuKind::Edit)];
+    if has_repo {
+        menus.push(("Git".into(), MenuKind::Git));
+    }
+    // A Run menu with nothing that applies to the active file is left out, not greyed.
+    if show_run {
+        menus.push(("Run".into(), MenuKind::Run));
+    }
+    for (i, name) in action_menu_names.iter().enumerate() {
+        if builtin_menu(name, has_repo).is_none() {
+            menus.push((name.clone(), MenuKind::Custom(i)));
+        }
+    }
+    menus.push(("Help".into(), MenuKind::Help));
+    menus
+}
+
 /// One row of a drop-down; `cmd: None` is a separator.
 pub(super) struct MenuItem {
     label: String,
@@ -71,26 +116,26 @@ impl Workspace {
         (groups, loose)
     }
 
-    /// Titles of the top-level menus: File, Edit, (Git,) one per action-file menu, Run, Help.
-    fn menu_titles(&self, cx: &App) -> Vec<String> {
-        let mut titles: Vec<String> = ["File", "Edit"].map(String::from).into();
-        if self.has_repo() {
-            titles.push("Git".into());
-        }
-        titles.extend(self.action_menus(cx).0.into_iter().map(|(name, _)| name));
-        titles.push("Run".into());
-        titles.push("Help".into());
-        titles
+    /// The top-level menus in order: File, Edit, (Git,) Run, one per new action-file menu, Help.
+    fn menu_layout(&self, cx: &App) -> Vec<(String, MenuKind)> {
+        let (groups, loose) = self.action_menus(cx);
+        // Run is only offered while a debug adapter handles the active file, or something else (a file-type
+        // action, the build server) would be listed in it.
+        let show_run = self.dap_available_for_active(cx) || !loose.is_empty() || self.bsp_available(cx);
+        let names: Vec<String> = groups.into_iter().map(|(name, _)| name).collect();
+        layout_menus(self.has_repo(), show_run, &names)
     }
 
     fn menu_items(&self, menu: usize, cx: &App) -> Vec<MenuItem> {
-        let custom = self.action_menus(cx).0.len();
-        let git = self.has_repo() as usize;
+        let Some((_, kind)) = self.menu_layout(cx).into_iter().nth(menu) else { return Vec::new() };
+        let (groups, loose) = self.action_menus(cx);
+        let has_repo = self.has_repo();
+        let extra: Vec<ActionDef> = groups.iter().filter(|(name, _)| builtin_menu(name, has_repo) == Some(kind)).flat_map(|(_, list)| list.clone()).collect();
         let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
         let k = |rest: &str| format!("{key}+{rest}");
-        let (lsp, dap) = (Features::lsp(cx), Features::dap(cx));
-        match menu {
-            0 => vec![
+        let dap = self.dap_available_for_active(cx);
+        let mut items = match kind {
+            MenuKind::File => vec![
                 act("New File", &k("N"), NewFile),
                 act("Open File...", &k("O"), OpenFile),
                 act("Open Folder...", &k("Shift+O"), OpenFolder),
@@ -107,8 +152,8 @@ impl Workspace {
                 sep(),
                 act("Exit", &k("Q"), Quit),
             ],
-            1 => {
-                let mut items = vec![
+            MenuKind::Edit => {
+                vec![
                     act("Undo", &k("Z"), Undo),
                     act("Redo", &if cfg!(target_os = "macos") { k("Shift+Z") } else { k("Y") }, Redo),
                     sep(),
@@ -125,14 +170,9 @@ impl Workspace {
                     sep(),
                     act("Find in Files...", &k("Shift+F"), FindInFiles),
                     act("Replace in Files...", &k("Shift+H"), ReplaceInFiles),
-                ];
-                if lsp {
-                    items.push(sep());
-                    items.push(act("Trigger Completion", "Ctrl+Space", TriggerCompletion));
-                }
-                items
+                ]
             }
-            2 if git == 1 => {
+            MenuKind::Git => {
                 let g = |label: &str, cmd: GitCmd| MenuItem { label: label.to_string(), shortcut: String::new(), cmd: Some(MenuCmd::Git(cmd)), enabled: true, checked: false };
                 vec![
                     g("Commit...", GitCmd::Commit),
@@ -151,12 +191,9 @@ impl Workspace {
                     g("Refresh", GitCmd::Refresh),
                 ]
             }
-            m if m >= 2 + git && m < 2 + git + custom => {
-                let (groups, _) = self.action_menus(cx);
-                groups.into_iter().nth(m - 2 - git).map(|(_, list)| list.into_iter().map(action_item).collect()).unwrap_or_default()
-            }
-            m if m == 2 + git + custom => {
-                let mut items: Vec<MenuItem> = self.action_menus(cx).1.into_iter().map(action_item).collect();
+            MenuKind::Custom(i) => groups.into_iter().nth(i).map(|(_, list)| list.into_iter().map(action_item).collect()).unwrap_or_default(),
+            MenuKind::Run => {
+                let mut items: Vec<MenuItem> = loose.into_iter().map(action_item).collect();
                 if dap {
                     if !items.is_empty() {
                         items.push(sep());
@@ -182,13 +219,19 @@ impl Workspace {
                 }
                 items
             }
-            _ => vec![MenuItem { label: "About Falcon Editor".into(), shortcut: String::new(), cmd: Some(MenuCmd::About), enabled: true, checked: false }],
+            MenuKind::Help => vec![MenuItem { label: "About Falcon Editor".into(), shortcut: String::new(), cmd: Some(MenuCmd::About), enabled: true, checked: false }],
+        };
+        // Actions naming a built-in menu (`menu = "Edit"`) join its entries.
+        if !extra.is_empty() {
+            items.push(sep());
+            items.extend(extra.into_iter().map(action_item));
         }
+        items
     }
 
     /// The File / Edit / Run / Help titles; the open one shows its drop-down.
     pub(super) fn render_menu_titles(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let titles = self.menu_titles(cx);
+        let titles: Vec<String> = self.menu_layout(cx).into_iter().map(|(title, _)| title).collect();
         div().flex().flex_row().items_center().gap(px(2.)).children(titles.into_iter().enumerate().map(|(ix, title)| {
             let open = self.menu_open == Some(ix);
             let button = div()
@@ -382,16 +425,17 @@ impl Workspace {
             ("act-explorer", Icon::Files, "Explorer".into(), self.sidebar_visible, || MenuCmd::ToggleExplorer),
             ("act-output", Icon::Terminal, format!("Output  ({key}+J)"), open(BottomPanel::Output), || MenuCmd::Act(Box::new(ToggleOutput))),
         ];
-        if Features::lsp(cx) {
+        if self.lsp_available_for_active(cx) {
             items.push(("act-problems", Icon::Alert, format!("Problems  ({key}+Shift+M)"), open(BottomPanel::Problems), || MenuCmd::Act(Box::new(ShowProblems))));
         }
-        if Features::dap(cx) {
+        if self.dap_available_for_active(cx) {
             items.push(("act-debug", Icon::Bug, format!("Debug Panel  ({key}+Shift+D)"), open(BottomPanel::Debug), || MenuCmd::Act(Box::new(ShowDebug))));
         }
         if self.bsp_available(cx) {
             items.push(("act-build", Icon::Wrench, "Build".into(), open(BottomPanel::Build), || MenuCmd::Act(Box::new(ShowBuild))));
         }
-        if self.psp_available(cx) && self.can_preview_active(cx) {
+        // A tab that is itself a preview (a picture...) needs no button for it.
+        if self.psp_available(cx) && self.can_preview_active(cx) && self.active_preview_path(cx).is_none() {
             items.push(("act-preview", Icon::PanelRight, format!("Preview  ({key}+Shift+V)"), self.preview_visible, || MenuCmd::Act(Box::new(TogglePreview))));
         }
         if Features::agent(cx) {
@@ -549,5 +593,45 @@ impl Workspace {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(layout: &[(String, MenuKind)]) -> Vec<&str> {
+        layout.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    #[test]
+    fn unknown_menus_are_created_just_before_help() {
+        let layout = layout_menus(false, true, &["Tools".into(), "Build".into()]);
+        assert_eq!(names(&layout), ["File", "Edit", "Run", "Tools", "Build", "Help"]);
+        assert_eq!(layout[3].1, MenuKind::Custom(0));
+        assert_eq!(layout[4].1, MenuKind::Custom(1));
+    }
+
+    #[test]
+    fn existing_menus_are_reused() {
+        // `Edit` and `help` exist; `Git` only does inside a repository.
+        let layout = layout_menus(false, true, &["Edit".into(), "help".into(), "Git".into()]);
+        assert_eq!(names(&layout), ["File", "Edit", "Run", "Git", "Help"]);
+        assert_eq!(layout[3].1, MenuKind::Custom(2), "no repository: Git is a new menu");
+        let layout = layout_menus(true, true, &["Git".into()]);
+        assert_eq!(names(&layout), ["File", "Edit", "Git", "Run", "Help"]);
+    }
+
+    #[test]
+    fn run_is_left_out_when_nothing_applies() {
+        let layout = layout_menus(false, false, &["Tools".into()]);
+        assert_eq!(names(&layout), ["File", "Edit", "Tools", "Help"]);
+    }
+
+    #[test]
+    fn builtin_names_ignore_case_and_spaces() {
+        assert_eq!(builtin_menu(" FILE ", false), Some(MenuKind::File));
+        assert_eq!(builtin_menu("Tools", true), None);
+        assert_eq!(builtin_menu("git", false), None);
     }
 }

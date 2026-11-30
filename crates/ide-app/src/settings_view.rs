@@ -185,6 +185,12 @@ struct AddForm {
     extra: Entity<TextField>,
     /// Language servers only: the files that mark a project's root.
     markers: Entity<TextField>,
+    /// The server is reached over TCP (otherwise through the program's stdin / stdout).
+    tcp: bool,
+    /// Preview servers: the editor renders the files itself.
+    internal: bool,
+    /// The TCP port; only shown (and used) while `tcp` is on.
+    port: Entity<TextField>,
     error: Option<String>,
     notice: Option<String>,
 }
@@ -197,6 +203,9 @@ impl AddForm {
             command: cx.new(|cx| TextField::new("", "the program and its arguments", cx)),
             extra: cx.new(|cx| TextField::new("", extra_placeholder, cx)),
             markers: cx.new(|cx| TextField::new("", "optional, e.g. Cargo.toml, go.mod", cx)),
+            tcp: false,
+            internal: false,
+            port: cx.new(|cx| TextField::new("", "1 - 65535, e.g. 38697", cx)),
             error: None,
             notice: None,
         }
@@ -813,6 +822,11 @@ impl SettingsView {
             .child(label)
     }
 
+    /// One of several mutually exclusive choices; the selected one is highlighted.
+    fn choice_pill(id: impl Into<gpui::ElementId>, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+        Self::pill(id, label.into()).when(selected, |d| d.bg(c(theme::BG_ACTIVE())).text_color(c(theme::TEXT())))
+    }
+
     fn card(header: impl IntoElement, rows: impl IntoElement) -> gpui::Div {
         div()
             .w_full()
@@ -957,7 +971,28 @@ impl SettingsView {
             .child(Self::group_title(title))
             .child(Self::row("Name", Some("How the server is listed".into()), form.name.clone()))
             .child(Self::row("File extensions", Some("The file types it serves. A file type has one server of each kind".into()), form.extensions.clone()))
-            .child(Self::row("Command", Some("The program that starts the server, with its arguments".into()), form.command.clone()))
+            .child(Self::row("Command", Some((if form.tcp { "The program to launch first, with its arguments ({port} is replaced by the port); leave empty if the server is already running" } else { "The program that starts the server, with its arguments" }).into()), form.command.clone()))
+            .child(Self::row("Transport", Some("How the editor talks to the server".into()), div().flex().flex_row().gap(px(6.))
+                .child(Self::choice_pill(("transport-stdio", form_index(kind)), "Standard I/O", !form.tcp).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.forms[form_index(kind)].tcp = false;
+                    cx.notify();
+                })))
+                .child(Self::choice_pill(("transport-tcp", form_index(kind)), "TCP / IP", form.tcp).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.forms[form_index(kind)].tcp = true;
+                    cx.notify();
+                })))))
+            .when(kind == Kind::Psp, |d| {
+                d.child(Self::row("Rendering", Some("HTML, SVG and image files can be shown by the embedded web view without any server program".into()), div().flex().flex_row().gap(px(6.))
+                    .child(Self::choice_pill(("render-server", 0usize), "Server program", !form.internal).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.forms[form_index(Kind::Psp)].internal = false;
+                        cx.notify();
+                    })))
+                    .child(Self::choice_pill(("render-internal", 0usize), "Built-in", form.internal).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.forms[form_index(Kind::Psp)].internal = true;
+                        cx.notify();
+                    })))))
+            })
+            .when(form.tcp, |d| d.child(Self::row("TCP port", Some("The port on 127.0.0.1 the server listens on".into()), form.port.clone())))
             .child(Self::row(extra_label, Some(extra_hint.into()), form.extra.clone()))
             .when(kind == Kind::Lsp, |d| {
                 d.child(Self::row("Root markers", Some("Files that mark a project's root (the folder the server starts in), separated by commas".into()), form.markers.clone()))
@@ -973,9 +1008,24 @@ impl SettingsView {
     fn add_server(&mut self, kind: crate::servers::Kind, cx: &mut Context<Self>) {
         let ix = form_index(kind);
         let read = |f: &Entity<TextField>, cx: &App| f.read(cx).text().trim().to_string();
-        let (name, extensions, command_line, extra, markers) = {
+        let internal = kind == crate::servers::Kind::Psp && self.forms[ix].internal;
+        let (name, extensions, command_line, extra, markers, port_text) = {
             let f = &self.forms[ix];
-            (read(&f.name, cx), read(&f.extensions, cx), read(&f.command, cx), read(&f.extra, cx), read(&f.markers, cx))
+            (read(&f.name, cx), read(&f.extensions, cx), read(&f.command, cx), read(&f.extra, cx), read(&f.markers, cx), if f.tcp { Some(read(&f.port, cx)) } else { None })
+        };
+        // The port is only taken in TCP mode; an unreadable one is an error rather than silently dropped.
+        let port = match port_text.as_deref() {
+            None => None,
+            Some(text) => match text.parse::<u16>() {
+                Ok(p) if p > 0 => Some(p),
+                _ => {
+                    let f = &mut self.forms[ix];
+                    f.error = Some("Enter a TCP port between 1 and 65535.".into());
+                    f.notice = None;
+                    cx.notify();
+                    return;
+                }
+            },
         };
         let mut parts = crate::agent_mcp::split_command_line(&command_line).into_iter();
         let new = crate::servers::NewServer {
@@ -985,13 +1035,15 @@ impl SettingsView {
             args: parts.collect(),
             extra,
             root_markers: markers.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect(),
+            port,
+            internal,
         };
         match crate::servers::add_server(cx, kind, new) {
             Ok(name) => {
                 let f = &mut self.forms[ix];
                 f.error = None;
                 f.notice = Some(format!("Added {name}. It is listed on the left."));
-                for field in [f.name.clone(), f.extensions.clone(), f.command.clone(), f.extra.clone(), f.markers.clone()] {
+                for field in [f.name.clone(), f.extensions.clone(), f.command.clone(), f.extra.clone(), f.markers.clone(), f.port.clone()] {
                     field.update(cx, |t, cx| t.set_text("", cx));
                 }
             }
@@ -1063,6 +1115,9 @@ impl SettingsView {
                 if !c.format.is_empty() {
                     rows = rows.child(Self::fact("Preferred format", c.format.clone()));
                 }
+                if c.internal {
+                    rows = rows.child(Self::fact("Rendering", "built-in (the embedded web view shows the file itself)".into()));
+                }
                 if let Some(port) = c.port {
                     rows = rows.child(Self::fact("TCP port", port.to_string()));
                 }
@@ -1092,7 +1147,7 @@ impl SettingsView {
                 let c = crate::servers::bsp_config(d);
                 let header = Self::card_header(
                     c.name.clone(),
-                    Self::command_badge(&c.command, false, cx),
+                    Self::command_badge(&c.command, c.port.is_some(), cx),
                     Self::server_switch(("bsp-enabled", ix), c.enabled, crate::servers::Kind::Bsp, d.source.clone(), cx),
                     Self::file_actions(("bsp-edit", ix), crate::servers::Kind::Bsp, d.source.clone(), cx),
                 );
@@ -1101,6 +1156,9 @@ impl SettingsView {
                     .flex_col()
                     .child(Self::fact("File type", format!("{} (.{})", d.file_type, d.extensions.join(", ."))))
                     .child(Self::fact("Command", [c.command.clone(), join_args(&c.args)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")));
+                if let Some(port) = c.port {
+                    rows = rows.child(Self::fact("TCP port", port.to_string()));
+                }
                 if !c.root_markers.is_empty() {
                     rows = rows.child(Self::fact("Root markers", c.root_markers.join(", ")));
                 }

@@ -106,13 +106,14 @@ pub enum Body {
 }
 
 pub struct Shown {
-    pub frame_info: String,
     pub body: Body,
     pub width: u32,
     pub height: u32,
     /// The page's HTML, kept so it can be opened in a browser, and the file the server wrote it to.
     pub html_source: Option<String>,
     pub html_file: Option<PathBuf>,
+    /// Identifies the page (source and file) so the web view only reloads when it changed.
+    pub html_key: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +151,37 @@ pub struct PspHub {
     render_gen: u64,
     /// Target queries sent to servers and not answered yet.
     pending_queries: usize,
+}
+
+/// The slot name and target id of the editor's own renderer (no server behind it).
+const BUILTIN_SLOT: &str = "(built-in)";
+const BUILTIN_ID: &str = "built-in";
+
+/// What the embedded web view can show by itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BuiltinKind {
+    Html,
+    Svg,
+    Raster(ImageFormat),
+}
+
+fn builtin_kind(ext: &str) -> Option<BuiltinKind> {
+    Some(match ext {
+        "html" | "htm" | "xhtml" => BuiltinKind::Html,
+        "svg" => BuiltinKind::Svg,
+        "png" => BuiltinKind::Raster(ImageFormat::Png),
+        "jpg" | "jpeg" => BuiltinKind::Raster(ImageFormat::Jpeg),
+        "gif" => BuiltinKind::Raster(ImageFormat::Gif),
+        "webp" => BuiltinKind::Raster(ImageFormat::Webp),
+        "bmp" => BuiltinKind::Raster(ImageFormat::Bmp),
+        "tif" | "tiff" => BuiltinKind::Raster(ImageFormat::Tiff),
+        _ => return None,
+    })
+}
+
+/// Whether the editor's own renderer can show `path` (HTML, SVG, common picture formats).
+pub fn builtin_supports(path: &Path) -> bool {
+    builtin_kind(&ext_of(path)).is_some()
 }
 
 fn ext_of(path: &Path) -> String {
@@ -236,6 +268,11 @@ impl PspHub {
         !self.slots.is_empty()
     }
 
+    /// A server announced by the project (`.psp/`) is running; it may preview any file.
+    pub fn has_announced(&self) -> bool {
+        self.slots.values().any(|s| matches!(s.source, Source::Announced(_)))
+    }
+
     /// Whether some preview server shows the active file.
     pub fn can_preview_active(&self) -> bool {
         !self.active_targets().is_empty()
@@ -250,19 +287,6 @@ impl PspHub {
     /// Whether the active file has at least one preview target.
     pub fn active_targets(&self) -> Vec<PreviewTarget> {
         self.active.as_ref().and_then(|p| self.docs.get(p)).map(|d| d.targets.iter().map(|t| t.target.clone()).collect()).unwrap_or_default()
-    }
-
-    /// A line about the server behind the selected target, for the header.
-    pub fn server_label(&self) -> Option<String> {
-        let doc = self.docs.get(self.active.as_ref()?)?;
-        let t = doc.targets.get(self.selected)?;
-        let slot = self.slots.get(&t.slot)?;
-        Some(match &slot.state {
-            SlotState::Starting => format!("{} (starting...)", slot.source.name()),
-            SlotState::Ready(c) if !c.info.version.is_empty() => format!("{} {}", slot.source.name(), c.info.version),
-            SlotState::Ready(_) => slot.source.name(),
-            SlotState::Failed(e) => format!("{}: {e}", slot.source.name()),
-        })
     }
 
     /// Statuses of servers that failed, for the preview's message.
@@ -291,11 +315,22 @@ impl PspHub {
     /// Servers that may preview `path`: the configured one for its extension, and every announced one.
     fn start_for(&mut self, path: &Path, cx: &mut Context<Self>) {
         let ext = ext_of(path);
-        let config = SettingsStore::get(cx)
-            .psp
-            .iter()
-            .find(|c| c.enabled && !c.command.trim().is_empty() && c.extensions.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext)))
-            .cloned();
+        let for_ext = |c: &&PspServerConfig| c.enabled && c.extensions.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext));
+        // `internal = true`: the editor's own renderer is a target of the file, with no server behind it.
+        let builtin = builtin_kind(&ext).is_some() && SettingsStore::get(cx).psp.iter().filter(for_ext).any(|c| c.internal);
+        if let Some(doc) = self.docs.get_mut(path) {
+            let has = doc.targets.iter().any(|t| t.slot == BUILTIN_SLOT);
+            if builtin && !has {
+                let target = PreviewTarget { id: BUILTIN_ID.into(), name: "Built-in".into(), source: Some(path.to_path_buf()), related: Vec::new(), formats: Vec::new(), viewport: None };
+                doc.targets.insert(0, DocTarget { slot: BUILTIN_SLOT.into(), target });
+                if self.active.as_deref() == Some(path) {
+                    self.schedule_render(cx);
+                }
+            } else if !builtin && has {
+                doc.targets.retain(|t| t.slot != BUILTIN_SLOT);
+            }
+        }
+        let config = SettingsStore::get(cx).psp.iter().filter(for_ext).find(|c| !c.command.trim().is_empty()).cloned();
         if let Some(config) = config {
             let key = slot_key(&config.name);
             self.ensure_server(key, Source::Configured(config), cx);
@@ -399,17 +434,6 @@ impl PspHub {
         cx.notify();
     }
 
-    pub fn select_target(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if self.selected != ix {
-            self.selected = ix;
-            self.shown = None;
-            self.shown_target = None;
-            self.accepted = 0;
-            self.schedule_render(cx);
-            cx.notify();
-        }
-    }
-
     /// The size the preview has on screen; a render is repeated when it changed noticeably.
     pub fn set_viewport(&mut self, width: u32, height: u32, cx: &mut Context<Self>) {
         let (w, h) = self.viewport;
@@ -435,18 +459,13 @@ impl PspHub {
         Viewport { width: self.viewport.0, height: self.viewport.1, scale: self.scale, dpi: Some((96.0 * self.scale).round() as u32), theme: Some(theme_name().to_string()) }
     }
 
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.shown_target = None;
-        self.schedule_render(cx);
-    }
-
     // ---- rendering ----
 
-    fn selected_target(&self) -> Option<(DocTarget, u64, String)> {
+    fn selected_target(&self) -> Option<(DocTarget, u64)> {
         let path = self.active.as_ref()?;
         let doc = self.docs.get(path)?;
         let t = doc.targets.get(self.selected.min(doc.targets.len().saturating_sub(1)))?.clone();
-        Some((t, doc.revision, doc.text.clone()))
+        Some((t, doc.revision))
     }
 
     /// Ask for a render once edits have settled (the server's `debounceMs`, at least a moment).
@@ -458,7 +477,7 @@ impl PspHub {
         let generation = self.render_gen;
         let debounce = self
             .selected_target()
-            .and_then(|(t, _, _)| self.slots.get(&t.slot).and_then(|s| if let SlotState::Ready(c) = &s.state { Some(Duration::from_millis(c.info.debounce_ms)) } else { None }))
+            .and_then(|(t, _)| self.slots.get(&t.slot).and_then(|s| if let SlotState::Ready(c) = &s.state { Some(Duration::from_millis(c.info.debounce_ms)) } else { None }))
             .unwrap_or_default()
             .max(MIN_DEBOUNCE);
         cx.spawn(async move |this, cx| {
@@ -477,9 +496,14 @@ impl PspHub {
         if !self.visible {
             return;
         }
-        let Some((target, revision, _)) = self.selected_target() else {
+        let Some((target, revision)) = self.selected_target() else {
             return;
         };
+        if target.slot == BUILTIN_SLOT {
+            // Only the built-in renderer needs the text itself.
+            let text = self.active.as_ref().and_then(|p| self.docs.get(p)).map(|d| d.text.clone()).unwrap_or_default();
+            return self.render_builtin(revision, text, cx);
+        }
         let Some(slot) = self.slots.get(&target.slot) else { return };
         let SlotState::Ready(client) = &slot.state else { return };
         let Some(format) = ide_psp::choose_format(slot.source.preferred_format(), &target.target.formats, &client.info.formats, &CLIENT_FORMATS) else {
@@ -505,8 +529,58 @@ impl PspHub {
         cx.notify();
     }
 
+    /// Show the active file with the editor's own renderer: pages and SVG from the editor text, pictures
+    /// from the file.
+    fn render_builtin(&mut self, revision: u64, text: String, cx: &mut Context<Self>) {
+        let Some(path) = self.active.clone() else { return };
+        let Some(kind) = builtin_kind(&ext_of(&path)) else { return };
+        let frame = |content: FrameContent, format: Format| Frame { target_id: BUILTIN_ID.into(), revision, format, width: 0, height: 0, render_time_ms: None, damaged: Vec::new(), content };
+        match kind {
+            BuiltinKind::Html => {
+                let content = FrameContent::Html { mode: ide_psp::HtmlMode::Full, content: text, styles: Vec::new(), patches: Vec::new(), file: Some(path) };
+                self.accept(frame(content, Format::Html));
+                cx.notify();
+            }
+            BuiltinKind::Svg => {
+                self.accept(frame(FrameContent::Svg { content: text }, Format::Svg));
+                cx.notify();
+            }
+            BuiltinKind::Raster(format) => {
+                self.status = RenderStatus::Rendering;
+                let file = path.clone();
+                let read = runtime::spawn(cx, async move { tokio::fs::read(&file).await });
+                cx.spawn(async move |this, cx| {
+                    let result = match read.await {
+                        Ok(Ok(bytes)) => Ok(bytes),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    this.update(cx, |hub, cx| {
+                        // A newer file or revision took over meanwhile.
+                        if hub.active.as_deref() != Some(path.as_path()) || hub.selected_target().is_none_or(|(t, r)| t.slot != BUILTIN_SLOT || r != revision) {
+                            return;
+                        }
+                        match result {
+                            Ok(bytes) => {
+                                hub.shown = Some(Shown { body: Body::Image(Arc::new(Image::from_bytes(format, bytes))), width: 0, height: 0, html_source: None, html_file: None, html_key: 0 });
+                                hub.shown_target = Some(BUILTIN_ID.into());
+                                hub.accepted = revision;
+                                hub.status = RenderStatus::Idle;
+                            }
+                            Err(e) => hub.status = RenderStatus::Failed(format!("Could not read the file: {e}")),
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+                cx.notify();
+            }
+        }
+    }
+
     fn on_rendered(&mut self, target_id: &str, revision: u64, result: Result<Frame, PspError>, cx: &mut Context<Self>) {
-        let still_current = self.selected_target().is_some_and(|(t, _, _)| t.target.id == target_id);
+        let still_current = self.selected_target().is_some_and(|(t, _)| t.target.id == target_id);
         match result {
             Ok(frame) => {
                 if still_current {
@@ -532,19 +606,22 @@ impl PspHub {
         }
         let previous = if self.shown_target.as_deref() == Some(frame.target_id.as_str()) { self.shown.as_ref().and_then(|s| s.html_source.clone()) } else { None };
         let (body, html_source) = prepare(&frame, previous.as_deref());
-        let info = format!(
-            "{} \u{b7} r{}{}",
-            frame.format.as_str(),
-            frame.revision,
-            frame.render_time_ms.map(|ms| format!(" \u{b7} {ms} ms")).unwrap_or_default()
-        );
         self.accepted = frame.revision;
         self.shown_target = Some(frame.target_id.clone());
         let html_file = match &frame.content {
             FrameContent::Html { file, .. } => file.clone(),
             _ => None,
         };
-        self.shown = Some(Shown { frame_info: info, body, width: frame.width, height: frame.height, html_source, html_file });
+        let html_key = html_source
+            .as_ref()
+            .map(|html| {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                (html_file.as_ref(), html).hash(&mut hasher);
+                hasher.finish()
+            })
+            .unwrap_or(0);
+        self.shown = Some(Shown { body, width: frame.width, height: frame.height, html_source, html_file, html_key });
         self.status = RenderStatus::Idle;
     }
 
@@ -748,7 +825,7 @@ impl PspHub {
             }
             PspEvent::Log { level, message } => self.push_log(level, message),
             PspEvent::Rendered(frame) => {
-                if self.visible && self.selected_target().is_some_and(|(t, _, _)| t.target.id == frame.target_id) {
+                if self.visible && self.selected_target().is_some_and(|(t, _)| t.target.id == frame.target_id) {
                     self.accept(frame);
                 }
             }

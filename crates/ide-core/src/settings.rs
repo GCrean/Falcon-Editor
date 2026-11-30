@@ -97,6 +97,9 @@ pub struct BspServerConfig {
     pub args: Vec<String>,
     pub root_markers: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// If set, connect to `127.0.0.1:<port>` instead of using stdio (the command is still launched
+    /// first when non-empty; `{port}` in args is replaced).
+    pub port: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -116,6 +119,8 @@ pub struct PspServerConfig {
     pub port: Option<u16>,
     /// Connect to this Unix domain socket or Windows named pipe instead of using stdio.
     pub pipe: String,
+    /// The editor renders these files itself in its web view (no server program).
+    pub internal: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -201,8 +206,9 @@ pub struct AgentSettings {
 impl Default for AgentSettings {
     fn default() -> Self {
         Self {
-            base_url: "http://localhost:11434".into(),
-            model: "qwen3-coder:30b".into(),
+            // No model server is assumed: the user sets one in Settings > Coding Agent.
+            base_url: String::new(),
+            model: String::new(),
             temperature: 0.2,
             context_window: 32768,
             allow_file_edits: true,
@@ -240,6 +246,11 @@ pub struct Settings {
     pub agent: AgentSettings,
     /// Files opened most recently, newest first (File > Recent Files).
     pub recent_files: Vec<PathBuf>,
+    /// The folder that was open when the editor last ran; reopened on a plain launch if it still exists.
+    pub last_folder: Option<PathBuf>,
+    /// Files that were open in tabs (in tab order) and the one that was active; restored on a plain launch.
+    pub open_tabs: Vec<PathBuf>,
+    pub active_tab: Option<PathBuf>,
 }
 
 /// Folders searched for a kind of resource (`themes`, `icons`): the one next to the executable
@@ -332,6 +343,15 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_round_trips() {
+        let s = Settings { last_folder: Some("/proj".into()), open_tabs: vec!["/proj/a.rs".into(), "/proj/b.rs".into()], active_tab: Some("/proj/b.rs".into()), ..Default::default() };
+        let back: Settings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert_eq!((back.last_folder, back.open_tabs, back.active_tab), (s.last_folder, s.open_tabs, s.active_tab));
+        let old: Settings = toml::from_str("recent_files = []").unwrap();
+        assert!(old.last_folder.is_none() && old.open_tabs.is_empty());
+    }
 
     #[test]
     fn shipped_folders_are_found_in_every_install_layout() {

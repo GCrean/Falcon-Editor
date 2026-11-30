@@ -21,13 +21,13 @@ use crate::find_bar::{FindBar, FindEvent};
 use crate::search_panel::{SearchEvent, SearchPanel};
 use crate::actions_store::ActionsStore;
 use crate::bsp_hub::BspHub;
-use crate::preview_panel::{PreviewEvent, PreviewPanel};
+use crate::preview_panel::PreviewPanel;
 use crate::psp_hub::PspHub;
 use crate::agent_mcp::McpHub;
 use crate::build_panel::{BuildEvent, BuildPanel};
 use crate::command_palette::{Command, CommandPalette, Entry, GitCmd, PaletteEvent};
 use crate::debug_hub::{DebugHub, DebugHubEvent};
-use crate::debug_panel::{DebugPanel, DebugPanelEvent};
+use crate::debug_panel::DebugPanel;
 use crate::lsp_hub::{LspHub, NavKind};
 use crate::mcp::{McpController, McpMessage, McpRequest, McpState};
 use ide_mcp::{SearchOptions, ToolOutput};
@@ -49,9 +49,15 @@ mod ui;
 /// Narrowest the agent panel can be dragged.
 const AGENT_MIN_WIDTH: f32 = 320.;
 
+/// A file that is not text (a picture, a model...) shown by the preview in its own tab.
+struct PreviewDoc {
+    path: PathBuf,
+}
+
 enum Tab {
     Editor(Entity<EditorView>),
     Settings(Entity<SettingsView>),
+    Preview(Entity<PreviewDoc>),
 }
 
 impl Tab {
@@ -59,6 +65,7 @@ impl Tab {
         match self {
             Tab::Editor(e) => e.entity_id(),
             Tab::Settings(s) => s.entity_id(),
+            Tab::Preview(p) => p.entity_id(),
         }
     }
 }
@@ -135,6 +142,8 @@ pub struct Workspace {
     git_bases: HashMap<PathBuf, Option<std::sync::Arc<String>>>,
     git_head: Option<String>,
     git_busy: bool,
+    /// Bumped per repository search so the answer for a folder that is no longer open is dropped.
+    git_search: u64,
     git_pending: bool,
     git_truncated: bool,
     git_next_poll: Option<std::time::Instant>,
@@ -149,6 +158,8 @@ pub struct Workspace {
     /// Last seen (modified time, size) of each open file, to notice changes made outside the IDE.
     disk_stamps: HashMap<PathBuf, (std::time::SystemTime, u64)>,
     tabs_scroll: gpui::ScrollHandle,
+    /// Tabs of the previous run are still being reopened; the session must not be saved half-restored.
+    restoring_session: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -221,6 +232,7 @@ impl Workspace {
             git_bases: HashMap::new(),
             git_head: None,
             git_busy: false,
+            git_search: 0,
             git_pending: false,
             git_truncated: false,
             git_next_poll: None,
@@ -232,6 +244,7 @@ impl Workspace {
             name_prompt: None,
             disk_stamps: HashMap::new(),
             tabs_scroll: gpui::ScrollHandle::new(),
+            restoring_session: false,
             _subscriptions: Vec::new(),
         };
         Self::start_disk_watch(cx);
@@ -303,10 +316,6 @@ impl Workspace {
             this.close_preview_if_unavailable(cx);
             cx.notify();
         }));
-        this._subscriptions.push(cx.subscribe(&preview_panel, |this, _, ev: &PreviewEvent, cx| match ev {
-            PreviewEvent::Close => this.set_preview_visible(false, cx),
-        }));
-        this.psp.update(cx, |h, cx| h.discover_workspace(cx));
         this.agent_mcp.update(cx, |h, cx| h.reconcile(cx));
         this._subscriptions.push(cx.observe(&lsp, |this, _, cx| {
             this.decorate_editors(cx);
@@ -323,9 +332,6 @@ impl Workspace {
             ProblemsEvent::Open { path, line, col } => this.open_path_at(path.clone(), Some((*line, *col)), window, cx),
             ProblemsEvent::Restart => this.lsp.update(cx, |h, cx| h.restart_all(cx)),
         }));
-        this._subscriptions.push(cx.subscribe_in(&debug_panel, window, |this, _, ev: &DebugPanelEvent, window, cx| match ev {
-            DebugPanelEvent::Start => this.start_debugging(window, cx),
-        }));
         this._subscriptions.push(cx.subscribe_in(&debug, window, |this, _, ev: &DebugHubEvent, window, cx| match ev {
             DebugHubEvent::Navigate { path, line } => this.open_path_at(path.clone(), Some((*line, 0)), window, cx),
         }));
@@ -335,7 +341,13 @@ impl Workspace {
         }));
         // A plain launch starts with an empty file; one given only a folder shows the welcome page instead.
         if files.is_empty() && blank_tab {
-            this.new_file(window, cx);
+            let saved = SettingsStore::get(cx).open_tabs.clone();
+            if saved.is_empty() {
+                this.new_file(window, cx);
+            } else {
+                let active = SettingsStore::get(cx).active_tab.clone();
+                this.restore_tabs(saved, active, window, cx);
+            }
         }
         for f in files {
             if f.path.exists() {
@@ -396,13 +408,88 @@ impl Workspace {
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
             self.active = ix;
+            // The menu bar changes with the active file (Run may disappear): never leave one open across it.
+            self.menu_open = None;
             self.tabs_scroll.scroll_to_item(ix);
             self.focus_active(window, cx);
             self.find_cache = None;
             self.refresh_find(false, cx);
             self.sync_preview_active(cx);
+            self.fix_panel_for_active(cx);
+            self.save_session(cx);
             cx.notify();
         }
+    }
+
+    /// Remember the folder, the open files and the active one for the next launch.
+    fn save_session(&self, cx: &mut Context<Self>) {
+        if self.restoring_session {
+            return;
+        }
+        let path_of = |t: &Tab, cx: &App| match t {
+            Tab::Editor(e) => e.read(cx).buffer.path().map(Path::to_path_buf),
+            Tab::Preview(p) => Some(p.read(cx).path.clone()),
+            Tab::Settings(_) => None,
+        };
+        let tabs: Vec<PathBuf> = self.tabs.iter().filter_map(|t| path_of(t, cx)).collect();
+        let active = self.tabs.get(self.active).filter(|t| !matches!(t, Tab::Settings(_))).map(|t| path_of(t, cx));
+        let folder = self.tree.root().to_path_buf();
+        // Settings::update copies and compares everything: skip it on the many calls that change nothing.
+        let saved = SettingsStore::get(cx);
+        if saved.open_tabs == tabs && saved.last_folder.as_ref() == Some(&folder) && active.as_ref().is_none_or(|a| saved.active_tab == *a) {
+            return;
+        }
+        SettingsStore::update(cx, |s| {
+            s.open_tabs = tabs;
+            if let Some(active) = active {
+                s.active_tab = active;
+            }
+            s.last_folder = Some(folder);
+        });
+    }
+
+    /// Reopen the files of the previous run in their old order. Files that are gone or unreadable are
+    /// skipped (and counted in the status bar).
+    fn restore_tabs(&mut self, paths: Vec<PathBuf>, active: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.restoring_session = true;
+        let read = runtime::spawn(cx, async move {
+            let mut loaded = Vec::new();
+            for p in paths {
+                let bytes = tokio::fs::read(&p).await;
+                loaded.push((p, bytes));
+            }
+            loaded
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = read.await.unwrap_or_default();
+            // Whether a non-text file has a preview depends on the action files.
+            Self::actions_loaded(&this, cx).await;
+            this.update_in(cx, |this, window, cx| {
+                let mut skipped = 0;
+                for (path, bytes) in loaded {
+                    match bytes {
+                        Ok(b) => match Buffer::from_bytes(path.clone(), b) {
+                            Ok(buffer) => this.add_editor(buffer, window, cx),
+                            Err(_) if this.can_preview_path(&path, cx) => this.open_preview_tab(path, window, cx),
+                            Err(_) => skipped += 1,
+                        },
+                        Err(_) => skipped += 1,
+                    }
+                }
+                this.restoring_session = false;
+                if this.tabs.is_empty() {
+                    this.new_file(window, cx);
+                } else if let Some(ix) = active.and_then(|a| this.find_open(&a, cx)) {
+                    this.activate(ix, window, cx);
+                }
+                this.save_session(cx);
+                if skipped > 0 {
+                    this.set_status(format!("{skipped} file{} from the last session could not be reopened", if skipped == 1 { "" } else { "s" }), true, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn add_editor(&mut self, buffer: Buffer, window: &mut Window, cx: &mut Context<Self>) {
@@ -457,7 +544,83 @@ impl Workspace {
     }
 
     fn find_open(&self, path: &Path, cx: &App) -> Option<usize> {
-        self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.read(cx).buffer.path() == Some(path)))
+        self.tabs.iter().position(|t| match t {
+            Tab::Editor(e) => e.read(cx).buffer.path() == Some(path),
+            Tab::Preview(p) => p.read(cx).path == path,
+            Tab::Settings(_) => false,
+        })
+    }
+
+    /// Whether a preview server or the built-in renderer is set up to show `path`.
+    fn can_preview_path(&self, path: &Path, cx: &App) -> bool {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        // Read the action files directly: the derived settings are filled in a moment after startup.
+        let defs = crate::actions_store::ActionsStore::get(cx).map(|s| s.psp_servers()).unwrap_or_default();
+        let configured = defs.iter().any(|d| {
+            let c = &d.spec;
+            c.enabled
+                && d.extensions.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext))
+                && ((c.internal && crate::psp_hub::builtin_supports(path))
+                    || (!c.command.trim().is_empty() && ide_transport::program_available(&c.command))
+                    || (c.command.trim().is_empty() && (c.port.is_some() || !c.pipe.is_empty())))
+        });
+        configured || self.psp.read(cx).has_announced()
+    }
+
+    /// Open a tab that shows `path` with the preview, for files that cannot be edited as text.
+    fn open_preview_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.find_open(&path, cx) {
+            return self.activate(ix, window, cx);
+        }
+        let blank_only = self.tabs.len() == 1 && matches!(&self.tabs[0], Tab::Editor(e) if {
+            let b = &e.read(cx).buffer;
+            b.path().is_none() && !b.is_dirty() && b.len_chars() == 0
+        });
+        if blank_only {
+            self.tabs.clear();
+            self.next_untitled = 1;
+        }
+        self.psp.update(cx, |h, cx| h.open_document(&path, String::new(), cx));
+        SettingsStore::update(cx, |s| s.note_recent(&path));
+        let doc = cx.new(|_| PreviewDoc { path });
+        self.tabs.push(Tab::Preview(doc));
+        let ix = self.tabs.len() - 1;
+        self.activate(ix, window, cx);
+    }
+
+    /// The action files are loaded in the background after startup; the preview servers they define are
+    /// not known before that.
+    async fn actions_loaded(this: &gpui::WeakEntity<Self>, cx: &mut gpui::AsyncWindowContext) {
+        for _ in 0..100 {
+            if this.update(cx, |_, cx| crate::actions_store::ActionsStore::get(cx).is_some()).unwrap_or(true) {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// `path` is not text: show it in a preview tab if some preview can, else say why it did not open.
+    fn open_preview_or_report(&mut self, path: PathBuf, why_not: String, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            Self::actions_loaded(&this, cx).await;
+            this.update_in(cx, |this, window, cx| {
+                if this.can_preview_path(&path, cx) {
+                    this.open_preview_tab(path, window, cx);
+                } else {
+                    this.set_status(why_not, true, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The file of the active tab when that tab is a preview tab.
+    fn active_preview_path(&self, cx: &App) -> Option<PathBuf> {
+        match self.tabs.get(self.active) {
+            Some(Tab::Preview(p)) => Some(p.read(cx).path.clone()),
+            _ => None,
+        }
     }
 
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -498,6 +661,10 @@ impl Workspace {
                     if let Some(p) = opened {
                         this.goto_in(&p, goto, cx);
                     }
+                }
+                // Not text, but a preview can show it: open it as a preview tab.
+                Err(e) if matches!(e.downcast_ref::<CoreError>(), Some(CoreError::NotUtf8(_))) => {
+                    this.open_preview_or_report(path, format!("Could not open file: {e}"), window, cx)
                 }
                 Err(e) => this.set_status(format!("Could not open file: {e}"), true, cx),
             })
@@ -545,6 +712,7 @@ impl Workspace {
                         this.tree = FileTree::new(dir);
                         this.refresh_tree();
                         this.init_git(cx);
+                        this.save_session(cx);
                         cx.notify();
                     })
                     .ok();
@@ -606,6 +774,7 @@ impl Workspace {
                         this.after_save(&editor, cx);
                         let saved = path.clone();
                         SettingsStore::update(cx, |s| s.note_recent(&saved));
+                        this.save_session(cx);
                         this.set_status(format!("Saved {}", path.display()), false, cx);
                     })
                     .ok();
@@ -633,11 +802,16 @@ impl Workspace {
         }
         self.synced.remove(&id);
         self.pending_sync.remove(&id);
+        if let Tab::Preview(p) = &self.tabs[ix] {
+            let path = p.read(cx).path.clone();
+            self.psp.update(cx, |h, cx| h.close_document(&path, cx));
+        }
         self.tabs.remove(ix);
         if ix < self.active || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1).min(self.tabs.len().saturating_sub(1));
         }
         self.focus_active(window, cx);
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -1109,6 +1283,7 @@ impl Workspace {
         self.bsp.update(cx, |h, _| h.shutdown_blocking(&rt));
         self.psp.update(cx, |h, _| h.shutdown_blocking(&rt));
         self.agent_mcp.update(cx, |h, _| h.shutdown());
+        self.save_session(cx);
         SettingsStore::flush(cx);
     }
 
@@ -1199,6 +1374,34 @@ impl Workspace {
         ok
     }
 
+    /// Path of the file in the active tab (none for untitled buffers and the settings tab).
+    fn active_path(&self, cx: &App) -> Option<PathBuf> {
+        self.active_editor().and_then(|e| e.read(cx).buffer.path().map(Path::to_path_buf))
+    }
+
+    /// A language server serves the active file's type (or is already running for it): offer Problems.
+    fn lsp_available_for_active(&self, cx: &App) -> bool {
+        let path = self.active_path(cx);
+        Features::lsp_for(cx, path.as_deref()) || path.as_deref().is_some_and(|p| self.lsp.read(cx).client_for(p).is_some())
+    }
+
+    /// A debug adapter serves the active file's type (or a session is running): offer the debugger.
+    fn dap_available_for_active(&self, cx: &App) -> bool {
+        self.debug.read(cx).is_active() || Features::dap_for(cx, self.active_path(cx).as_deref())
+    }
+
+    /// Switch away from a bottom panel whose feature does not apply to the active file.
+    fn fix_panel_for_active(&mut self, cx: &App) {
+        let unavailable = match self.panel {
+            BottomPanel::Problems => !self.lsp_available_for_active(cx),
+            BottomPanel::Debug => !self.dap_available_for_active(cx),
+            _ => false,
+        };
+        if unavailable {
+            self.panel = BottomPanel::Output;
+        }
+    }
+
     fn require_dap(&mut self, cx: &mut Context<Self>) -> bool {
         let ok = Features::dap(cx);
         if !ok {
@@ -1227,10 +1430,11 @@ impl Workspace {
     /// Show or hide the preview beside the editor.
     fn set_preview_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.preview_visible = visible;
-        if !visible {
+        let shown = visible || self.active_preview_path(cx).is_some();
+        if !shown {
             self.preview_panel.update(cx, |p, _| p.hide_webview());
         }
-        self.psp.update(cx, |h, cx| h.set_visible(visible, cx));
+        self.psp.update(cx, |h, cx| h.set_visible(shown, cx));
         self.sync_preview_active(cx);
         cx.notify();
     }
@@ -1250,13 +1454,20 @@ impl Workspace {
 
     /// The preview follows the active editor's file and the size of its pane.
     fn sync_preview_active(&mut self, cx: &mut Context<Self>) {
-        let path = self.active_editor().and_then(|e| e.read(cx).buffer.path().map(Path::to_path_buf));
-        let width = (self.preview_width - 28.).max(120.) as u32;
+        let tab_path = self.active_preview_path(cx);
+        let on_tab = tab_path.is_some();
+        let path = tab_path.or_else(|| self.active_editor().and_then(|e| e.read(cx).buffer.path().map(Path::to_path_buf)));
+        let width = if on_tab { 900 } else { (self.preview_width - 28.).max(120.) as u32 };
         let scale = self.window_scale;
+        let shown = self.preview_visible || on_tab;
+        if !shown {
+            self.preview_panel.update(cx, |p, _| p.hide_webview());
+        }
         self.psp.update(cx, |h, cx| {
             h.set_scale(scale, cx);
             h.set_viewport(width, 700, cx);
             h.set_active(path, cx);
+            h.set_visible(shown, cx);
         });
         self.close_preview_if_unavailable(cx);
     }
@@ -1862,6 +2073,7 @@ impl Workspace {
             let Some(Tab::Editor(editor)) = self.tabs.get(ix).map(|t| match t {
                 Tab::Editor(e) => Tab::Editor(e.clone()),
                 Tab::Settings(s) => Tab::Settings(s.clone()),
+                Tab::Preview(p) => Tab::Preview(p.clone()),
             }) else {
                 return;
             };
@@ -2110,7 +2322,7 @@ impl Workspace {
                                 col + 1
                             ))
                         }
-                        Tab::Settings(_) => None,
+                        Tab::Settings(_) | Tab::Preview(_) => None,
                     })
                     .collect();
                 let out = if rows.is_empty() { "No files are open.".to_string() } else { format!("(* = active)\n{}", rows.join("\n")) };
@@ -2244,8 +2456,12 @@ impl Workspace {
 
     fn show_panel(&mut self, panel: BottomPanel, cx: &mut Context<Self>) {
         match panel {
-            BottomPanel::Problems if !self.require_lsp(cx) => return,
-            BottomPanel::Debug if !self.require_dap(cx) => return,
+            BottomPanel::Problems if !self.lsp_available_for_active(cx) => {
+                return self.unavailable("Problems", "no language server handles the active file (Settings > Language Servers)", cx);
+            }
+            BottomPanel::Debug if !self.dap_available_for_active(cx) => {
+                return self.unavailable("Debugging", "no debug adapter handles the active file (Settings > Debug Adapters)", cx);
+            }
             BottomPanel::Build if !self.require_bsp(cx) => return,
             _ => {}
         }
@@ -2291,6 +2507,7 @@ impl Render for Workspace {
         let pane = match self.tabs.get(self.active) {
             Some(Tab::Editor(e)) => div().size_full().child(e.clone()).into_any_element(),
             Some(Tab::Settings(s)) => div().size_full().child(s.clone()).into_any_element(),
+            Some(Tab::Preview(_)) => div().size_full().child(self.preview_panel.clone()).into_any_element(),
             None => Self::render_welcome(cx).into_any_element(),
         };
 
@@ -2300,8 +2517,8 @@ impl Render for Workspace {
             match self.panel {
                 BottomPanel::Output if self.output.read(cx).dock == Dock::Right => (None, Some(self.output.clone().into())),
                 BottomPanel::Output => (Some(self.output.clone().into()), None),
-                BottomPanel::Problems if Features::lsp(cx) => (Some(self.problems.clone().into()), None),
-                BottomPanel::Debug if Features::dap(cx) => (Some(self.debug_panel.clone().into()), None),
+                BottomPanel::Problems if self.lsp_available_for_active(cx) => (Some(self.problems.clone().into()), None),
+                BottomPanel::Debug if self.dap_available_for_active(cx) => (Some(self.debug_panel.clone().into()), None),
                 BottomPanel::Search => (Some(self.search.clone().into()), None),
                 BottomPanel::Build => (Some(self.build_panel.clone().into()), None),
                 // The feature went away while its panel was open (e.g. the server was uninstalled).
@@ -2514,7 +2731,7 @@ impl Render for Workspace {
                                                 div().absolute().top(px(8.)).right(px(22.)).child(self.find_bar.clone())
                                             })),
                                     )
-                                    .children(self.preview_visible.then(|| {
+                                    .children((self.preview_visible && self.active_preview_path(cx).is_none()).then(|| {
                                         div()
                                             .relative()
                                             .w(px(self.preview_width))

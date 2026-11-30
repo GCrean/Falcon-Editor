@@ -1,0 +1,7 @@
+# SVG drawings are previewed by the editor's own web view.
+name = "SVG"
+extensions = ["svg"]
+
+[psp]
+name = "SVG Viewer"
+internal = true

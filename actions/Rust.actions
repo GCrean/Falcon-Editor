@@ -1,0 +1,35 @@
+# Rust. Needs rustup's rust-analyzer and cargo on the PATH.
+name = "Rust"
+extensions = ["rs"]
+
+[lsp]
+name = "rust-analyzer"
+command = "rust-analyzer"
+language_id = "rust"
+root_markers = ["Cargo.toml"]
+
+[[action]]
+id = "run"
+label = "Cargo Run"
+menu = "Run"
+shortcut = "secondary-shift-r"
+command = "cargo"
+args = ["run"]
+cwd = "{project_root}"
+
+[[action]]
+id = "build"
+label = "Cargo Build"
+menu = "Build"
+shortcut = "secondary-shift-b"
+command = "cargo"
+args = ["build"]
+cwd = "{project_root}"
+
+[[action]]
+id = "test"
+label = "Cargo Test"
+menu = "Build"
+command = "cargo"
+args = ["test"]
+cwd = "{project_root}"

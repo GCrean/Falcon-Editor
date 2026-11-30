@@ -1,0 +1,34 @@
+# C and C++ headers and sources. Language server: clangd. Debugger: lldb-dap (part of LLVM).
+# Build builds the current file with debug information next to it; the debugger runs that program.
+# (On Windows add .exe: change "{dir}/{file_stem}" to "{dir}/{file_stem}.exe" below.)
+name = "C++"
+extensions = ["cpp", "cc", "cxx", "hpp", "hh", "hxx", "h"]
+
+[lsp]
+name = "clangd"
+command = "clangd"
+language_id = "cpp"
+root_markers = ["compile_commands.json", "CMakeLists.txt", ".clangd"]
+
+[dap]
+name = "lldb-dap"
+command = "lldb-dap"
+adapter_type = "lldb-dap"
+launch_defaults = '{"program":"{dir}/{file_stem}","cwd":"{dir}"}'
+
+[[action]]
+id = "build"
+label = "Build File (clang++ -g)"
+menu = "Build"
+shortcut = "secondary-shift-b"
+command = "clang++"
+args = ["-g", "-std=c++20", "{file}", "-o", "{dir}/{file_stem}"]
+cwd = "{dir}"
+
+[[action]]
+id = "run"
+label = "Run Built Program"
+menu = "Run"
+shortcut = "secondary-shift-r"
+command = "{dir}/{file_stem}"
+cwd = "{dir}"

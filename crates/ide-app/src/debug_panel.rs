@@ -1,62 +1,46 @@
-//! Debug panel: execution controls, call stack, variables and the debug console.
-use gpui::{div, prelude::*, px, ClickEvent, Context, Entity, EventEmitter, SharedString, Window};
+//! Debug panel: call stack, variables and the debug console, one tab each. Stepping and starting are in
+//! the Run menu (and on F5, F10, F11...).
+use gpui::{div, prelude::*, px, ClickEvent, Context, Entity, SharedString, Window};
 use ide_dap::SessionState;
 
 use crate::debug_hub::{DebugHub, LineKind};
 use crate::theme::{self, c};
 
-pub enum DebugPanelEvent {
-    /// Start debugging the active file (needs workspace context: file, root, save-first).
-    Start,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DebugTab {
+    CallStack,
+    Variables,
+    Console,
 }
 
-impl EventEmitter<DebugPanelEvent> for DebugPanel {}
+impl DebugTab {
+    const ALL: [DebugTab; 3] = [DebugTab::CallStack, DebugTab::Variables, DebugTab::Console];
+
+    fn label(self) -> &'static str {
+        match self {
+            DebugTab::CallStack => "Call Stack",
+            DebugTab::Variables => "Variables",
+            DebugTab::Console => "Console",
+        }
+    }
+}
 
 pub struct DebugPanel {
     hub: Entity<DebugHub>,
+    tab: DebugTab,
     _sub: gpui::Subscription,
 }
 
 impl DebugPanel {
     pub fn new(hub: Entity<DebugHub>, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&hub, |_, _, cx| cx.notify());
-        Self { hub, _sub: sub }
-    }
-
-    fn tool(id: &'static str, label: &'static str, enabled: bool) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
-            .px_2()
-            .h(px(22.))
-            .flex()
-            .items_center()
-            .rounded(px(3.))
-            .text_size(px(12.))
-            .text_color(c(if enabled { theme::TEXT() } else { theme::TEXT_MUTED() }))
-            .when(enabled, |d| d.hover(|s| s.bg(c(theme::BG_HOVER())).cursor_pointer()))
-            .child(label)
-    }
-
-    fn column(title: &'static str, body: impl IntoElement, id: &'static str) -> impl IntoElement {
-        div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .border_r_1()
-            .border_color(c(theme::BORDER()))
-            .child(div().px_3().py(px(3.)).text_size(px(11.)).text_color(c(theme::TEXT_MUTED())).child(title))
-            .child(div().id(id).flex_1().min_h_0().overflow_y_scroll().child(body))
+        Self { hub, tab: DebugTab::CallStack, _sub: sub }
     }
 }
 
 impl Render for DebugPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hub = self.hub.read(cx);
-        let active = hub.is_active();
-        let stopped = hub.is_stopped();
-        let running = active && !stopped && hub.state.is_some();
 
         let state_text = match (&hub.state, hub.starting) {
             (_, true) => "Starting...".to_string(),
@@ -126,9 +110,6 @@ impl Render for DebugPanel {
             div().px_3().text_size(px(12.)).text_color(c(color)).whitespace_nowrap().child(SharedString::from(text.clone()))
         });
 
-        let first_label = if stopped { "Continue" } else { "Start" };
-        let can_first = stopped || !active;
-
         div()
             .size_full()
             .flex()
@@ -146,20 +127,26 @@ impl Render for DebugPanel {
                     .items_center()
                     .gap_1()
                     .bg(c(theme::BG_TAB_BAR()))
-                    .child(div().px_2().text_size(px(11.)).text_color(c(theme::TEXT_MUTED())).child("DEBUG"))
-                    .child(Self::tool("dbg-start", first_label, can_first).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if stopped {
-                            this.hub.update(cx, |h, cx| h.resume(cx));
-                        } else if !active {
-                            cx.emit(DebugPanelEvent::Start);
-                        }
-                    })))
-                    .child(Self::tool("dbg-pause", "Pause", running).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.hub.update(cx, |h, cx| h.pause(cx)))))
-                    .child(Self::tool("dbg-over", "Step Over", stopped).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.hub.update(cx, |h, cx| h.step_over(cx)))))
-                    .child(Self::tool("dbg-in", "Step In", stopped).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.hub.update(cx, |h, cx| h.step_in(cx)))))
-                    .child(Self::tool("dbg-out", "Step Out", stopped).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.hub.update(cx, |h, cx| h.step_out(cx)))))
-                    .child(Self::tool("dbg-stop", "Stop", active).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.hub.update(cx, |h, cx| h.stop(cx)))))
-                    .child(div().pl_3().text_size(px(12.)).child(state_text))
+                    .children(DebugTab::ALL.into_iter().map(|tab| {
+                        let selected = self.tab == tab;
+                        div()
+                            .id(tab.label())
+                            .px_2()
+                            .h(px(22.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(3.))
+                            .text_size(px(12.))
+                            .text_color(c(if selected { theme::TEXT() } else { theme::TEXT_MUTED() }))
+                            .when(selected, |d| d.bg(c(theme::BG_ACTIVE())))
+                            .when(!selected, |d| d.hover(|s| s.bg(c(theme::BG_HOVER())).cursor_pointer()))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.tab = tab;
+                                cx.notify();
+                            }))
+                            .child(tab.label())
+                    }))
+                    .child(div().pl_3().text_size(px(12.)).text_color(c(theme::TEXT())).child(state_text))
                     .child(
                         div()
                             .pl_3()
@@ -168,15 +155,15 @@ impl Render for DebugPanel {
                             .child(status_text),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_row()
-                    .child(Self::column("CALL STACK", div().children(frames), "dbg-frames"))
-                    .child(Self::column("VARIABLES", div().children(vars), "dbg-vars"))
-                    .child(Self::column("CONSOLE", div().children(console), "dbg-console")),
-            )
+            .child(match self.tab {
+                DebugTab::CallStack => body("dbg-frames", div().children(frames)).into_any_element(),
+                DebugTab::Variables => body("dbg-vars", div().children(vars)).into_any_element(),
+                DebugTab::Console => body("dbg-console", div().children(console)).into_any_element(),
+            })
     }
+}
+
+/// The scrolling area under the tab bar.
+fn body(id: &'static str, content: impl IntoElement) -> impl IntoElement {
+    div().id(id).flex_1().min_h_0().overflow_y_scroll().child(content)
 }

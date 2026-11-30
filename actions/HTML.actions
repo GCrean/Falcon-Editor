@@ -1,0 +1,7 @@
+# HTML pages are previewed by the editor's own web view: no server program is needed.
+name = "HTML"
+extensions = ["html", "htm", "xhtml"]
+
+[psp]
+name = "Html Viewer"
+internal = true

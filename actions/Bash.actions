@@ -1,0 +1,18 @@
+# Shell scripts. Language server: npm install -g bash-language-server.
+name = "Bash"
+extensions = ["sh", "bash"]
+
+[lsp]
+name = "bash-language-server"
+command = "bash-language-server"
+args = ["start"]
+language_id = "shellscript"
+
+[[action]]
+id = "run"
+label = "Run Script"
+menu = "Run"
+shortcut = "secondary-shift-r"
+command = "bash"
+args = ["{file}"]
+cwd = "{dir}"

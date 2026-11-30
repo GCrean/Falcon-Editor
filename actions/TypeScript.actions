@@ -1,0 +1,27 @@
+# TypeScript. Language server: npm install -g typescript typescript-language-server.
+name = "TypeScript"
+extensions = ["ts", "tsx", "mts", "cts"]
+
+[lsp]
+name = "typescript-language-server"
+command = "typescript-language-server"
+args = ["--stdio"]
+language_id = "typescript"
+root_markers = ["tsconfig.json", "package.json"]
+
+[[action]]
+id = "check"
+label = "Type Check (tsc)"
+menu = "Build"
+shortcut = "secondary-shift-b"
+command = "npx"
+args = ["tsc", "--noEmit"]
+cwd = "{project_root}"
+
+[[action]]
+id = "test"
+label = "npm test"
+menu = "Build"
+command = "npm"
+args = ["test"]
+cwd = "{project_root}"

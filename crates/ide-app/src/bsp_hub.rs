@@ -36,8 +36,20 @@ impl Source {
 
     fn process(&self, root: &Path) -> ProcessSpec {
         match self {
-            Source::Configured(c) => ProcessSpec { command: c.command.clone(), args: c.args.clone(), env: c.env.clone(), cwd: Some(root.to_path_buf()) },
+            Source::Configured(c) => {
+                let port = c.port.map(|p| p.to_string()).unwrap_or_default();
+                let args = c.args.iter().map(|a| a.replace("{port}", &port)).collect();
+                ProcessSpec { command: c.command.clone(), args, env: c.env.clone(), cwd: Some(root.to_path_buf()) }
+            }
             Source::Announced(f) => ProcessSpec { command: f.argv[0].clone(), args: f.argv[1..].to_vec(), env: Default::default(), cwd: Some(root.to_path_buf()) },
+        }
+    }
+
+    /// The TCP port to connect to instead of talking over the program's stdio.
+    fn port(&self) -> Option<u16> {
+        match self {
+            Source::Configured(c) => c.port,
+            Source::Announced(_) => None,
         }
     }
 
@@ -213,7 +225,7 @@ impl BspHub {
         let config = SettingsStore::get(cx)
             .bsp
             .iter()
-            .find(|c| c.enabled && !c.command.trim().is_empty() && c.extensions.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext)))
+            .find(|c| c.enabled && !(c.command.trim().is_empty() && c.port.is_none()) && c.extensions.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext)))
             .cloned();
         let Some(config) = config else { return };
         let root = self.root_for(path, &config.root_markers);
@@ -235,10 +247,15 @@ impl BspHub {
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let spec = source.process(&root);
+        let port = source.port();
         let languages = source.languages();
         let start_root = root.clone();
         let start = runtime::spawn(cx, async move {
-            let conn = Connection::spawn_process(&spec).map_err(|e| e.to_string())?;
+            let conn = match port {
+                Some(port) => Connection::spawn_and_connect(Some(&spec), "127.0.0.1", port, std::time::Duration::from_secs(20)).await,
+                None => Connection::spawn_process(&spec),
+            }
+            .map_err(|e| e.to_string())?;
             BspClient::start(conn, &start_root, &languages, tx).await.map_err(|e| e.to_string())
         });
         let event_key = key.clone();

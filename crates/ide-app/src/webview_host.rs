@@ -8,6 +8,7 @@
 //! WebView2 pumps Windows messages, which would run GPUI's tasks inside GPUI's own update and
 //! panic. The other platforms create it directly on the UI thread.
 use std::path::Path;
+use std::sync::OnceLock;
 
 use gpui::{Bounds, Pixels, Window};
 use wry::dpi::{LogicalPosition, LogicalSize};
@@ -15,6 +16,45 @@ use wry::{NewWindowResponse, Rect, WebViewBuilder};
 
 /// No scripts, no network: only inline content and files.
 const CSP: &str = "default-src 'none'; img-src data: file: blob:; style-src 'unsafe-inline' file:; font-src data: file:; media-src data: file:";
+
+/// Where the page reports Ctrl + wheel zoom steps (+1 / -1).
+static ZOOM_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<i32>> = OnceLock::new();
+
+/// The stream of zoom steps made with Ctrl + wheel over the page. There is one consumer (the preview):
+/// the first call gets the receiver, later calls get `None`.
+pub fn zoom_events() -> Option<tokio::sync::mpsc::UnboundedReceiver<i32>> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    ZOOM_TX.set(tx).ok().map(|_| rx)
+}
+
+/// Mouse handling inside the page, since the web view is a native window GPUI never sees the mouse of:
+/// dragging with the left button pans the page, Ctrl + wheel asks the editor to zoom (the plain wheel scrolls).
+const PAGE_SCRIPT: &str = r#"
+(function () {
+  var drag = null;
+  var style = document.createElement('style');
+  style.textContent = 'html{cursor:grab} html.falcon-panning{cursor:grabbing;user-select:none}';
+  document.addEventListener('DOMContentLoaded', function () { document.head.appendChild(style); });
+  addEventListener('mousedown', function (e) {
+    if (e.button !== 0) return;
+    if (e.target.closest && e.target.closest('a,input,textarea,select,button,[contenteditable]')) return;
+    drag = { x: e.clientX, y: e.clientY, sx: scrollX, sy: scrollY };
+    document.documentElement.classList.add('falcon-panning');
+    e.preventDefault();
+  }, true);
+  addEventListener('mousemove', function (e) {
+    if (!drag) return;
+    if (e.buttons !== 1) { drag = null; document.documentElement.classList.remove('falcon-panning'); return; }
+    scrollTo(drag.sx - (e.clientX - drag.x), drag.sy - (e.clientY - drag.y));
+  }, true);
+  addEventListener('mouseup', function () { drag = null; document.documentElement.classList.remove('falcon-panning'); }, true);
+  addEventListener('wheel', function (e) {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    window.ipc.postMessage('zoom:' + (e.deltaY < 0 ? 1 : -1));
+  }, { passive: false, capture: true });
+})();
+"#;
 
 /// URLs the page itself may use; everything else is handed to the browser or blocked.
 fn allowed_navigation(url: &str) -> bool {
@@ -74,6 +114,15 @@ fn builder(background: u32) -> WebViewBuilder<'static> {
         .with_background_color((r, g, b, 255))
         .with_bounds(Rect { position: LogicalPosition::new(0.0, 0.0).into(), size: LogicalSize::new(1.0, 1.0).into() })
         .with_visible(false)
+        .with_initialization_script(PAGE_SCRIPT)
+        .with_ipc_handler(|request| match request.body().strip_prefix("zoom:").and_then(|n| n.parse::<i32>().ok()) {
+            Some(step) => {
+                if let Some(tx) = ZOOM_TX.get() {
+                    let _ = tx.send(step.signum());
+                }
+            }
+            None => {}
+        })
         .with_navigation_handler(|url| {
             if allowed_navigation(&url) {
                 true
@@ -121,6 +170,8 @@ mod backend {
         /// Where the preview is, in logical pixels of the application window's client area.
         Place(i32, i32, i32, i32),
         Visible(bool),
+        /// The page's zoom factor (1.0 = 100 %).
+        Zoom(f64),
         Stop,
     }
 
@@ -208,6 +259,7 @@ mod backend {
                     // Logical placement requested by the UI, and what was applied to the popup.
                     let mut want: Option<(i32, i32, i32, i32)> = None;
                     let mut visible = false;
+                    let mut zoom = 1.0f64;
                     let mut applied: Option<(i32, i32, i32, i32, bool)> = None;
                     'run: loop {
                         while let Ok(cmd) = rx.try_recv() {
@@ -216,6 +268,12 @@ mod backend {
                                     if let Err(e) = view.load_html(&html) {
                                         tracing::warn!("web view could not load the preview: {e}");
                                     }
+                                    // A new page may come up at the default zoom.
+                                    let _ = view.zoom(zoom);
+                                }
+                                Cmd::Zoom(z) => {
+                                    zoom = z;
+                                    let _ = view.zoom(z);
                                 }
                                 Cmd::Place(x, y, w, h) => want = Some((x, y, w, h)),
                                 Cmd::Visible(v) => visible = v,
@@ -286,6 +344,10 @@ mod backend {
         pub fn set_visible(&self, visible: bool) {
             let _ = self.tx.send(Cmd::Visible(visible));
         }
+
+        pub fn set_zoom(&self, zoom: f64) {
+            let _ = self.tx.send(Cmd::Zoom(zoom));
+        }
     }
 
     impl Drop for Backend {
@@ -330,6 +392,10 @@ mod backend {
         pub fn set_visible(&self, visible: bool) {
             let _ = self.view.set_visible(visible);
         }
+
+        pub fn set_zoom(&self, zoom: f64) {
+            let _ = self.view.zoom(zoom);
+        }
     }
 }
 
@@ -339,6 +405,7 @@ pub struct WebViewHost {
     loaded: Option<u64>,
     visible: bool,
     placed: Option<(i32, i32, i32, i32)>,
+    zoom: f64,
 }
 
 impl WebViewHost {
@@ -346,7 +413,7 @@ impl WebViewHost {
     /// Wayland session on Linux...); the caller then draws the page itself. On Windows the web view
     /// is made in the background, so a missing WebView2 runtime shows up later in [`Self::failure`].
     pub fn create(window: &Window, background: u32) -> Result<WebViewHost, String> {
-        Ok(WebViewHost { backend: backend::Backend::create(window, background)?, loaded: None, visible: false, placed: None })
+        Ok(WebViewHost { backend: backend::Backend::create(window, background)?, loaded: None, visible: false, placed: None, zoom: 1.0 })
     }
 
     pub fn failure(&self) -> Option<String> {
@@ -357,7 +424,16 @@ impl WebViewHost {
     pub fn load(&mut self, key: u64, html: &str, base: Option<&Path>, dark: bool) {
         if self.loaded != Some(key) {
             self.backend.load_html(&prepare_html(html, base, dark));
+            self.backend.set_zoom(self.zoom);
             self.loaded = Some(key);
+        }
+    }
+
+    /// Zoom the page (1.0 = 100 %).
+    pub fn set_zoom(&mut self, zoom: f64) {
+        if (self.zoom - zoom).abs() > f64::EPSILON {
+            self.zoom = zoom;
+            self.backend.set_zoom(zoom);
         }
     }
 

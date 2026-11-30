@@ -80,6 +80,7 @@ pub fn bsp_config(def: &ServerDef<BspSpec>) -> BspServerConfig {
         args: s.args.clone(),
         root_markers: s.root_markers.clone(),
         env: s.env.clone(),
+        port: s.port,
     }
 }
 
@@ -96,6 +97,7 @@ pub fn psp_config(def: &ServerDef<PspSpec>) -> PspServerConfig {
         format: s.format.trim().to_ascii_lowercase(),
         port: s.port,
         pipe: s.pipe.trim().to_string(),
+        internal: s.internal,
     }
 }
 
@@ -146,6 +148,10 @@ pub struct NewServer {
     pub extra: String,
     /// Language servers: files that mark a project's root.
     pub root_markers: Vec<String>,
+    /// Connect over TCP to this port instead of using stdio (the command may then be empty).
+    pub port: Option<u16>,
+    /// Preview servers: the editor renders the files itself, no program is needed.
+    pub internal: bool,
 }
 
 /// Define a new server or adapter: its table goes into the action file of its file type (a new file when the
@@ -155,8 +161,11 @@ pub fn add_server(cx: &mut App, kind: Kind, new: NewServer) -> Result<String, St
     if extensions.is_empty() {
         return Err("Enter the file extensions the server is for, e.g. rs or py, pyi.".into());
     }
-    if new.command.trim().is_empty() {
-        return Err("Enter the command that starts the server.".into());
+    if new.command.trim().is_empty() && new.port.is_none() && !(new.internal && kind == Kind::Psp) {
+        return Err("Enter the command that starts the server (or a TCP port to connect to).".into());
+    }
+    if new.port == Some(0) {
+        return Err("The TCP port must be between 1 and 65535.".into());
     }
     let dir = SettingsStore::get(cx).actions_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -172,18 +181,26 @@ pub fn add_server(cx: &mut App, kind: Kind, new: NewServer) -> Result<String, St
             return Err(format!("The file type {} already has one ({}). Remove it first or edit its action file.", existing.name, existing.source.display()));
         }
     }
-    let name = if new.name.trim().is_empty() { new.command.trim().to_string() } else { new.name.trim().to_string() };
+    let name = if !new.name.trim().is_empty() {
+        new.name.trim().to_string()
+    } else if new.command.trim().is_empty() && new.internal {
+        format!("{} (built-in)", extensions[0])
+    } else if new.command.trim().is_empty() {
+        format!("{} (port {})", extensions[0], new.port.unwrap_or_default())
+    } else {
+        new.command.trim().to_string()
+    };
     let extra = new.extra.trim().to_string();
     let value = match kind {
-        Kind::Lsp => toml::Value::try_from(LspSpec { name: name.clone(), command: new.command.clone(), args: new.args, language_id: if extra.is_empty() { extensions[0].clone() } else { extra }, root_markers: new.root_markers.clone(), ..Default::default() }),
-        Kind::Dap => toml::Value::try_from(DapSpec { name: name.clone(), command: new.command.clone(), args: new.args, adapter_type: extra, ..Default::default() }),
-        Kind::Bsp => toml::Value::try_from(BspSpec { name: name.clone(), command: new.command.clone(), args: new.args, root_markers: extra.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect(), ..Default::default() }),
+        Kind::Lsp => toml::Value::try_from(LspSpec { name: name.clone(), command: new.command.clone(), args: new.args, language_id: if extra.is_empty() { extensions[0].clone() } else { extra }, root_markers: new.root_markers.clone(), port: new.port, ..Default::default() }),
+        Kind::Dap => toml::Value::try_from(DapSpec { name: name.clone(), command: new.command.clone(), args: new.args, adapter_type: extra, port: new.port, ..Default::default() }),
+        Kind::Bsp => toml::Value::try_from(BspSpec { name: name.clone(), command: new.command.clone(), args: new.args, root_markers: extra.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect(), port: new.port, ..Default::default() }),
         Kind::Psp => {
             let format = extra.to_ascii_lowercase();
             if !format.is_empty() && !matches!(format.as_str(), "html" | "svg" | "png" | "rgba") {
                 return Err("The preferred format is html, svg, png or rgba (or empty).".into());
             }
-            toml::Value::try_from(PspSpec { name: name.clone(), command: new.command.clone(), args: new.args, format, ..Default::default() })
+            toml::Value::try_from(PspSpec { name: name.clone(), command: new.command.clone(), args: new.args, format, port: new.port, internal: new.internal, ..Default::default() })
         }
     }
     .map_err(|e| e.to_string())?;

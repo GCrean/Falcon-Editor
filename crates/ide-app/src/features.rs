@@ -78,14 +78,57 @@ pub fn dap_usable(settings: &Settings, installed: &dyn Fn(&str) -> bool) -> bool
 }
 
 pub fn bsp_usable(settings: &Settings, installed: &dyn Fn(&str) -> bool) -> bool {
-    settings.bsp.iter().any(|c| c.enabled && !c.command.trim().is_empty() && installed(&c.command))
+    settings.bsp.iter().any(|c| c.enabled && ((!c.command.trim().is_empty() && installed(&c.command)) || (c.command.trim().is_empty() && c.port.is_some())))
 }
 
 pub fn psp_usable(settings: &Settings, installed: &dyn Fn(&str) -> bool) -> bool {
-    settings.psp.iter().any(|c| c.enabled && ((!c.command.trim().is_empty() && installed(&c.command)) || (c.command.trim().is_empty() && (c.port.is_some() || !c.pipe.is_empty()))))
+    settings.psp.iter().any(|c| c.enabled && ((!c.command.trim().is_empty() && installed(&c.command)) || (c.command.trim().is_empty() && (c.port.is_some() || !c.pipe.is_empty()))
+        || c.internal))
+}
+
+/// Whether `extensions` (as written in an action file, with or without a dot) include `ext`.
+fn handles_extension(extensions: &[String], ext: &str) -> bool {
+    extensions.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext))
+}
+
+/// An enabled server for `ext` that can be started: its program is installed, or it is reached over a port only.
+fn server_for_extension<'a>(
+    entries: impl Iterator<Item = (bool, &'a [String], &'a str, Option<u16>)>,
+    ext: &str,
+    installed: &dyn Fn(&str) -> bool,
+) -> bool {
+    entries.into_iter().any(|(enabled, extensions, command, port)| {
+        enabled && handles_extension(extensions, ext) && ((!command.trim().is_empty() && installed(&command)) || (command.trim().is_empty() && port.is_some()))
+    })
+}
+
+/// A usable language server handles files of type `ext`.
+pub fn lsp_usable_for(settings: &Settings, ext: &str, installed: &dyn Fn(&str) -> bool) -> bool {
+    server_for_extension(settings.lsp.iter().map(|c| (c.enabled, c.extensions.as_slice(), c.command.as_str(), c.port)), ext, installed)
+}
+
+/// A usable debug adapter handles files of type `ext`.
+pub fn dap_usable_for(settings: &Settings, ext: &str, installed: &dyn Fn(&str) -> bool) -> bool {
+    server_for_extension(settings.dap.iter().map(|c| (c.enabled, c.extensions.as_slice(), c.command.as_str(), c.port)), ext, installed)
+}
+
+fn extension_of(path: &std::path::Path) -> Option<String> {
+    path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase())
 }
 
 impl Features {
+    /// A language server that is installed (or reached by port) handles `path`'s file type.
+    pub fn lsp_for(cx: &App, path: Option<&std::path::Path>) -> bool {
+        let Some(ext) = path.and_then(extension_of) else { return false };
+        lsp_usable_for(SettingsStore::get(cx), &ext, &|c| Self::tool_available(cx, c))
+    }
+
+    /// A debug adapter that is installed (or reached by port) handles `path`'s file type.
+    pub fn dap_for(cx: &App, path: Option<&std::path::Path>) -> bool {
+        let Some(ext) = path.and_then(extension_of) else { return false };
+        dap_usable_for(SettingsStore::get(cx), &ext, &|c| Self::tool_available(cx, c))
+    }
+
     pub fn init(cx: &mut App) {
         cx.set_global(Features::default());
         Self::refresh(cx);
@@ -141,7 +184,13 @@ impl Features {
         let endpoint = crate::agent_panel::endpoint(&settings.agent);
         let to_check = commands_to_check(&settings, &action_commands);
 
-        let probe = runtime::spawn(cx, async move { ide_agent::list_models(&endpoint).await });
+        let no_server = settings.agent.base_url.trim().is_empty();
+        let probe = runtime::spawn(cx, async move {
+            if no_server {
+                return Err(ide_agent::AgentError::Protocol("no model server is configured (Settings > Coding Agent)".into()));
+            }
+            ide_agent::list_models(&endpoint).await
+        });
         let executor = cx.background_executor().clone();
         cx.spawn(async move |cx| {
             let installed: HashMap<String, bool> = executor
@@ -214,6 +263,20 @@ mod tests {
         assert!(!dap_usable(&Settings { dap: vec![adapter(true, "debugpy-nope", None)], ..Default::default() }, &installed));
         assert!(dap_usable(&Settings { dap: vec![adapter(true, "dlv", Some(5))], ..Default::default() }, &installed));
         assert!(!dap_usable(&Settings { dap: vec![adapter(false, "dlv", None)], ..Default::default() }, &installed));
+    }
+
+    #[test]
+    fn servers_are_matched_by_file_type() {
+        let installed = |c: &str| c == "gopls" || c == "dlv";
+        let mut s = Settings::default();
+        s.lsp.push(LspServerConfig { name: "go".into(), enabled: true, command: "gopls".into(), extensions: vec![".go".into()], ..Default::default() });
+        s.dap.push(DapAdapterConfig { name: "go".into(), enabled: true, command: "dlv".into(), extensions: vec!["go".into()], ..Default::default() });
+        assert!(lsp_usable_for(&s, "go", &installed));
+        assert!(!lsp_usable_for(&s, "rs", &installed), "no server for .rs");
+        assert!(dap_usable_for(&s, "GO", &installed));
+        assert!(!dap_usable_for(&s, "py", &installed));
+        s.dap[0].enabled = false;
+        assert!(!dap_usable_for(&s, "go", &installed));
     }
 
     #[test]

@@ -84,6 +84,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     Application::new().with_assets(icons::Assets).run(move |cx| {
+        let mut root = root;
         if let Err(e) = runtime::init(cx) {
             eprintln!("fatal: {e:#}");
             cx.quit();
@@ -97,6 +98,12 @@ fn main() -> anyhow::Result<()> {
         theme_store::ThemeStore::init(cx);
         icon_theme::IconStore::init(cx);
         syntax_store::SyntaxStore::init(cx);
+        // A plain launch (no paths given) reopens the folder of the last run if it still exists.
+        if blank_tab {
+            if let Some(last) = SettingsStore::get(cx).last_folder.clone().filter(|p| p.is_dir()) {
+                root = last;
+            }
+        }
         actions_store::ActionsStore::init(cx);
         folder_watch::start(cx);
         features::Features::init(cx);

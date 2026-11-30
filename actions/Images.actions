@@ -1,0 +1,7 @@
+# Pictures are not text: they open in a tab of their own, shown by the editor's own web view.
+name = "Images"
+extensions = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"]
+
+[psp]
+name = "Image Viewer"
+internal = true

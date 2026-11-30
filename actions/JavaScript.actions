@@ -1,0 +1,27 @@
+# JavaScript. Language server: npm install -g typescript typescript-language-server.
+name = "JavaScript"
+extensions = ["js", "mjs", "cjs", "jsx"]
+
+[lsp]
+name = "typescript-language-server (JS)"
+command = "typescript-language-server"
+args = ["--stdio"]
+language_id = "javascript"
+root_markers = ["package.json", "jsconfig.json"]
+
+[[action]]
+id = "run"
+label = "Run with Node"
+menu = "Run"
+shortcut = "secondary-shift-r"
+command = "node"
+args = ["{file}"]
+cwd = "{dir}"
+
+[[action]]
+id = "test"
+label = "npm test"
+menu = "Build"
+command = "npm"
+args = ["test"]
+cwd = "{project_root}"

@@ -23,6 +23,8 @@ pub(super) enum MenuAction {
     CopyPath(PathBuf),
     /// Delete a file or a folder with everything in it (after a confirmation); `true`: a folder.
     Delete(PathBuf, bool),
+    /// Rename a file or folder of the explorer.
+    Rename(PathBuf),
     Refresh,
     Git(GitFileCmd),
 }
@@ -55,15 +57,17 @@ pub(super) struct NamePrompt {
     branch: bool,
     /// The prompt asks for a commit message.
     commit: bool,
+    /// Set when the prompt asks for the new name of this explorer entry.
+    rename_path: Option<PathBuf>,
 }
 
 impl NamePrompt {
     pub(super) fn branch(field: Entity<TextField>) -> Self {
-        Self { field, dir: PathBuf::new(), folder: false, error: None, rename: None, branch: true, commit: false }
+        Self { field, dir: PathBuf::new(), folder: false, error: None, rename: None, branch: true, commit: false, rename_path: None }
     }
 
     pub(super) fn commit(field: Entity<TextField>) -> Self {
-        Self { field, dir: PathBuf::new(), folder: false, error: None, rename: None, branch: false, commit: true }
+        Self { field, dir: PathBuf::new(), folder: false, error: None, rename: None, branch: false, commit: true, rename_path: None }
     }
 }
 
@@ -80,6 +84,7 @@ impl Workspace {
         items.push(("Close All Tabs".to_string(), MenuAction::CloseAll));
         let path = self.tabs.iter().find(|t| t.id() == id).and_then(|t| match t {
             Tab::Editor(e) => e.read(cx).buffer.path().map(Path::to_path_buf),
+            Tab::Preview(p) => Some(p.read(cx).path.clone()),
             Tab::Settings(_) => None,
         });
         if let Some(p) = path {
@@ -119,6 +124,7 @@ impl Workspace {
         if let Some((p, is_dir)) = target {
             items.push(("Copy Path".to_string(), MenuAction::CopyPath(p.clone())));
             items.push((SEPARATOR.to_string(), MenuAction::Refresh));
+            items.push(("Rename...".to_string(), MenuAction::Rename(p.clone())));
             items.push((if is_dir { "Delete Folder..." } else { "Delete..." }.to_string(), MenuAction::Delete(p, is_dir)));
         }
         items.push((SEPARATOR.to_string(), MenuAction::Refresh));
@@ -219,6 +225,7 @@ impl Workspace {
                 self.set_status("Path copied to the clipboard", false, cx);
             }
             MenuAction::Delete(path, is_dir) => self.delete_path(path, is_dir, window, cx),
+            MenuAction::Rename(path) => self.begin_rename_path(path, window, cx),
             MenuAction::Git(cmd) => match cmd {
                 GitFileCmd::Stage(p) => self.git_stage(p, cx),
                 GitFileCmd::Unstage(p) => self.git_unstage(p, cx),
@@ -331,8 +338,77 @@ impl Workspace {
         let placeholder = if folder { "folder name" } else { "file name, e.g. main.rs" };
         let field = cx.new(|cx| TextField::new("", placeholder, cx));
         window.focus(&field.read(cx).focus_handle(cx));
-        self.name_prompt = Some(NamePrompt { field, dir, folder, error: None, rename: None, branch: false, commit: false });
+        self.name_prompt = Some(NamePrompt { field, dir, folder, error: None, rename: None, branch: false, commit: false, rename_path: None });
         cx.notify();
+    }
+
+    /// Ask for the new name of a file or folder of the explorer.
+    fn begin_rename_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if path == self.tree.root() || !path.starts_with(self.tree.root()) {
+            self.set_status("The workspace folder itself cannot be renamed here", true, cx);
+            return;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let folder = path.is_dir();
+        let field = cx.new(|cx| TextField::new(&name, "new name", cx));
+        window.focus(&field.read(cx).focus_handle(cx));
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        self.name_prompt = Some(NamePrompt { field, dir, folder, error: None, rename: None, branch: false, commit: false, rename_path: Some(path) });
+        cx.notify();
+    }
+
+    /// Rename `from` to `name` in its folder, then repoint open tabs (also those inside a renamed folder).
+    /// Returns an error message to show in the prompt.
+    fn rename_path(&mut self, from: &Path, name: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let bad_name = name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.ends_with(['.', ' '])
+            || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']);
+        if bad_name {
+            return Err("Enter a name without slashes or other special characters".to_string());
+        }
+        let Some(parent) = from.parent() else { return Err("This entry cannot be renamed".to_string()) };
+        let to = parent.join(name);
+        if to == from {
+            return Ok(());
+        }
+        // A case-only change (a.txt -> A.txt) "exists" on case-insensitive file systems; that is fine.
+        if to.exists() && !to.to_string_lossy().eq_ignore_ascii_case(&from.to_string_lossy()) {
+            return Err(format!("{name} already exists"));
+        }
+        std::fs::rename(from, &to).map_err(|e| format!("Could not rename: {e}"))?;
+        let editors: Vec<Entity<EditorView>> = self
+            .editors()
+            .into_iter()
+            .filter(|e| e.read(cx).buffer.path().is_some_and(|p| p.starts_with(from)))
+            .collect();
+        for editor in editors {
+            let id = editor.entity_id();
+            let Some(old) = editor.read(cx).buffer.path().map(Path::to_path_buf) else { continue };
+            let Ok(rest) = old.strip_prefix(from) else { continue };
+            let new = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
+            if let Some(path) = self.lsp_paths.remove(&id) {
+                self.lsp.update(cx, |h, cx| h.close_document(&path, cx));
+                self.bsp.update(cx, |h, _| h.close_document(&path));
+                self.psp.update(cx, |h, cx| h.close_document(&path, cx));
+            }
+            self.disk_stamps.remove(&old);
+            editor.update(cx, |ed, cx| {
+                ed.buffer.set_path(new);
+                cx.emit(EditorChanged);
+                cx.notify();
+            });
+            self.lsp_open(&editor, cx);
+        }
+        self.tree.expand(parent);
+        self.refresh_tree();
+        self.refresh_git(cx);
+        self.decorate_editors(cx);
+        self.save_session(cx);
+        self.set_status(format!("Renamed to {name}"), false, cx);
+        self.focus_active(window, cx);
+        Ok(())
     }
 
     /// F2: ask for the new name of the symbol under the caret.
@@ -355,7 +431,7 @@ impl Workspace {
         let field = cx.new(|cx| TextField::new(&word, "new name", cx));
         field.update(cx, |f, _| f.select_everything());
         window.focus(&field.read(cx).focus_handle(cx));
-        self.name_prompt = Some(NamePrompt { field, dir: PathBuf::new(), folder: false, error: None, rename: Some((path, line, col)), branch: false, commit: false });
+        self.name_prompt = Some(NamePrompt { field, dir: PathBuf::new(), folder: false, error: None, rename: Some((path, line, col)), branch: false, commit: false, rename_path: None });
         cx.notify();
     }
 
@@ -435,6 +511,18 @@ impl Workspace {
             self.name_prompt = None;
             self.focus_active(window, cx);
             self.create_branch(name, cx);
+            return;
+        }
+        if let Some(from) = prompt.rename_path.clone() {
+            match self.rename_path(&from, &name, window, cx) {
+                Ok(()) => self.name_prompt = None,
+                Err(e) => {
+                    if let Some(prompt) = self.name_prompt.as_mut() {
+                        prompt.error = Some(e);
+                    }
+                    cx.notify();
+                }
+            }
             return;
         }
         if let Some(target) = prompt.rename.clone() {
@@ -552,6 +640,8 @@ impl Workspace {
             "Commit changes".to_string()
         } else if prompt.branch {
             "New branch".to_string()
+        } else if let Some(p) = &prompt.rename_path {
+            format!("Rename {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
         } else if prompt.rename.is_some() {
             "Rename symbol".to_string()
         } else if prompt.folder {
@@ -597,7 +687,7 @@ impl Workspace {
                         .child(div().text_size(px(13.)).text_color(c(theme::TEXT())).child(title))
                         .child(prompt.field.clone())
                         .children(prompt.error.clone().map(|e| div().text_size(px(12.)).text_color(c(theme::ERROR())).child(e)))
-                        .child(div().text_size(px(11.)).text_color(c(theme::TEXT_FAINT())).child(if prompt.rename.is_some() { "Enter to rename, Esc to cancel" } else if prompt.commit { "Enter to commit, Esc to cancel" } else if prompt.branch { "Enter to create and switch to it, Esc to cancel" } else { "Enter to create, Esc to cancel" })),
+                        .child(div().text_size(px(11.)).text_color(c(theme::TEXT_FAINT())).child(if prompt.rename.is_some() || prompt.rename_path.is_some() { "Enter to rename, Esc to cancel" } else if prompt.commit { "Enter to commit, Esc to cancel" } else if prompt.branch { "Enter to create and switch to it, Esc to cancel" } else { "Enter to create, Esc to cancel" })),
                 )
                 .into_any_element(),
         )

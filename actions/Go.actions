@@ -1,0 +1,42 @@
+# Go. Language server: go install golang.org/x/tools/gopls@latest. Debugger: go install github.com/go-delve/delve/cmd/dlv@latest.
+name = "Go"
+extensions = ["go"]
+
+[lsp]
+name = "gopls"
+command = "gopls"
+language_id = "go"
+root_markers = ["go.mod"]
+
+[dap]
+name = "delve"
+command = "dlv"
+args = ["dap", "--listen=127.0.0.1:{port}"]
+port = 38697
+adapter_type = "go"
+launch_defaults = '{"mode":"debug","program":"{dir}"}'
+
+[[action]]
+id = "run"
+label = "Go Run"
+menu = "Run"
+shortcut = "secondary-shift-r"
+command = "go"
+args = ["run", "{file}"]
+cwd = "{dir}"
+
+[[action]]
+id = "build"
+label = "Go Build"
+menu = "Build"
+command = "go"
+args = ["build", "./..."]
+cwd = "{project_root}"
+
+[[action]]
+id = "test"
+label = "Go Test"
+menu = "Build"
+command = "go"
+args = ["test", "./..."]
+cwd = "{project_root}"

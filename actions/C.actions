@@ -1,0 +1,25 @@
+# C sources (headers belong to C++.actions). Language server: clangd.
+name = "C"
+extensions = ["c"]
+
+[lsp]
+name = "clangd (C)"
+command = "clangd"
+language_id = "c"
+root_markers = ["compile_commands.json", "Makefile", ".clangd"]
+
+[[action]]
+id = "build"
+label = "Build File (clang -g)"
+menu = "Build"
+shortcut = "secondary-shift-b"
+command = "clang"
+args = ["-g", "{file}", "-o", "{dir}/{file_stem}"]
+cwd = "{dir}"
+
+[[action]]
+id = "run"
+label = "Run Built Program"
+menu = "Run"
+command = "{dir}/{file_stem}"
+cwd = "{dir}"

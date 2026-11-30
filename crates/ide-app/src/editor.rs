@@ -1650,9 +1650,12 @@ impl gpui::Element for EditorElement {
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
 
         window.paint_quad(fill(bounds, c(theme::BG())));
-        if let Some(cl) = pre.current_line {
-            window.paint_quad(fill(cl, c(theme::BG_CURRENT_LINE())));
-        }
+        // The line bands follow the scroll position: keep them inside the editor when their line is off screen.
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(cl) = pre.current_line {
+                window.paint_quad(fill(cl, c(theme::BG_CURRENT_LINE())));
+            }
+        });
         let pad = px(8.);
         let line_height = pre.line_height;
         let scroll = pre.scroll;
@@ -1660,7 +1663,7 @@ impl gpui::Element for EditorElement {
         let gutter_bounds = pre.gutter_bounds;
 
         if let Some(band) = pre.exec_band {
-            window.paint_quad(fill(band, gpui::rgba(0xe2c08d44)));
+            window.with_content_mask(Some(ContentMask { bounds }), |window| window.paint_quad(fill(band, gpui::rgba(0xe2c08d44))));
         }
         window.with_content_mask(Some(ContentMask { bounds: text_bounds }), |window| {
             for (quad, current) in &pre.find_quads {

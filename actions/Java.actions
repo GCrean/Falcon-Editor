@@ -1,0 +1,26 @@
+# Java. Language server: Eclipse JDT LS (the "jdtls" launcher on the PATH).
+name = "Java"
+extensions = ["java"]
+
+[lsp]
+name = "jdtls"
+command = "jdtls"
+language_id = "java"
+root_markers = ["pom.xml", "build.gradle", "build.gradle.kts", ".project"]
+
+[[action]]
+id = "run"
+label = "Run File (java)"
+menu = "Run"
+shortcut = "secondary-shift-r"
+command = "java"
+args = ["{file}"]
+cwd = "{dir}"
+
+[[action]]
+id = "build"
+label = "Compile File (javac)"
+menu = "Build"
+command = "javac"
+args = ["{file}"]
+cwd = "{dir}"
