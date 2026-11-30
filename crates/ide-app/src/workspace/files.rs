@@ -702,10 +702,31 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(Duration::from_millis(1000)).await;
                 tick = tick.wrapping_add(1);
+                let check_tree = tick % 2 == 0;
+                // What is on disk (file stamps, the explorer's folders) is read on the background executor.
+                let Ok((paths, tree)) = this.update(cx, |this, cx| {
+                    let paths: Vec<PathBuf> = this.editors().iter().filter_map(|e| e.read(cx).buffer.path().map(Path::to_path_buf)).collect();
+                    (paths, (check_tree && this.sidebar_visible).then(|| this.tree.clone()))
+                }) else {
+                    break;
+                };
+                let scan = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let stamps: Vec<(PathBuf, Option<(SystemTime, u64)>)> = paths
+                            .into_iter()
+                            .map(|p| {
+                                let stamp = std::fs::metadata(&p).ok().map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
+                                (p, stamp)
+                            })
+                            .collect();
+                        (stamps, tree.map(|t| t.visible_entries()))
+                    })
+                    .await;
                 if this
                     .update(cx, |this, cx| {
-                        this.poll_disk(tick % 2 == 0, cx);
-                        if tick % 2 == 0 && this.git_poll_due() {
+                        this.apply_disk_scan(scan.0, scan.1, cx);
+                        if check_tree && this.git_poll_due() {
                             this.refresh_git(cx);
                         }
                     })
@@ -718,16 +739,16 @@ impl Workspace {
         .detach();
     }
 
-    fn poll_disk(&mut self, check_tree: bool, cx: &mut Context<Self>) {
-        for editor in self.editors() {
-            let Some(path) = editor.read(cx).buffer.path().map(Path::to_path_buf) else { continue };
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
-            let stamp = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
+    /// Act on what the background scan found: reload open files that changed on disk, refresh the explorer.
+    fn apply_disk_scan(&mut self, stamps: Vec<(PathBuf, Option<(SystemTime, u64)>)>, entries: Option<Vec<TreeEntry>>, cx: &mut Context<Self>) {
+        for (path, stamp) in stamps {
+            let Some(stamp) = stamp else { continue };
             match self.disk_stamps.insert(path.clone(), stamp) {
                 None => continue, // first sighting: the buffer was just loaded from this file
                 Some(old) if old == stamp => continue,
                 Some(_) => {}
             }
+            let Some(editor) = self.editors().into_iter().find(|e| e.read(cx).buffer.path() == Some(path.as_path())) else { continue };
             let Ok(bytes) = std::fs::read(&path) else { continue };
             let Ok(text) = String::from_utf8(bytes) else { continue };
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
@@ -747,8 +768,7 @@ impl Workspace {
         }
         let open: HashSet<PathBuf> = self.editors().iter().filter_map(|e| e.read(cx).buffer.path().map(Path::to_path_buf)).collect();
         self.disk_stamps.retain(|p, _| open.contains(p));
-        if check_tree && self.sidebar_visible {
-            let entries = self.tree.visible_entries();
+        if let Some(entries) = entries {
             if entries != self.tree_entries {
                 self.tree_entries = entries;
                 cx.notify();

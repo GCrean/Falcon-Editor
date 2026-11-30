@@ -355,22 +355,41 @@ impl LspClient {
         let Some(version) = self.docs().open(uri.as_str()) else {
             return self.did_change(path, text); // already open: treat as a content update
         };
+        self.docs().set_text(uri.as_str(), text);
         self.shared.notify(
             "textDocument/didOpen",
             json!({"textDocument": {"uri": uri.as_str(), "languageId": language_id, "version": version, "text": text}}),
         )
     }
 
-    /// Send the full new text. Ignored when the document is not open or the server wants no changes.
+    /// Tell the server about the new text: only the edited range when the server takes incremental changes,
+    /// else the full text. Ignored when the document is not open or the server wants no changes.
     pub fn did_change(&self, path: &Path, text: &str) -> Result<(), LspError> {
         let uri = Self::doc_uri(path)?;
         if self.sync_kind == TextDocumentSyncKind::NONE {
             return Ok(());
         }
-        let Some(version) = self.docs().change(uri.as_str()) else { return Ok(()) };
+        let (version, change) = {
+            let mut docs = self.docs();
+            if !docs.is_open(uri.as_str()) {
+                return Ok(());
+            }
+            let old = docs.set_text(uri.as_str(), text);
+            let change = match (self.sync_kind == TextDocumentSyncKind::INCREMENTAL, old) {
+                (true, Some(old)) => match crate::sync::text_change(&old, text) {
+                    Some(c) => Some(json!({
+                        "range": {"start": {"line": c.start.0, "character": c.start.1}, "end": {"line": c.end.0, "character": c.end.1}},
+                        "text": c.text,
+                    })),
+                    None => return Ok(()), // nothing changed
+                },
+                _ => None,
+            };
+            (docs.change(uri.as_str()).unwrap_or(1), change)
+        };
         self.shared.notify(
             "textDocument/didChange",
-            json!({"textDocument": {"uri": uri.as_str(), "version": version}, "contentChanges": [{"text": text}]}),
+            json!({"textDocument": {"uri": uri.as_str(), "version": version}, "contentChanges": [change.unwrap_or_else(|| json!({"text": text}))]}),
         )
     }
 

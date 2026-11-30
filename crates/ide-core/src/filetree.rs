@@ -11,6 +11,7 @@ pub struct TreeEntry {
 }
 
 /// Lazily-expanded directory tree. Directories are read only when expanded.
+#[derive(Clone)]
 pub struct FileTree {
     root: PathBuf,
     expanded: HashSet<PathBuf>,

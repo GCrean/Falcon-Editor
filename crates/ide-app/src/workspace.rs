@@ -452,16 +452,23 @@ impl Workspace {
     /// skipped (and counted in the status bar).
     fn restore_tabs(&mut self, paths: Vec<PathBuf>, active: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.restoring_session = true;
-        let read = runtime::spawn(cx, async move {
-            let mut loaded = Vec::new();
-            for p in paths {
-                let bytes = tokio::fs::read(&p).await;
-                loaded.push((p, bytes));
-            }
-            loaded
-        });
+        // Every file is read at the same time; the tabs are still made in the old order.
+        let reads: Vec<_> = paths
+            .into_iter()
+            .map(|p| {
+                let file = p.clone();
+                (p, runtime::spawn(cx, async move { tokio::fs::read(&file).await }))
+            })
+            .collect();
         cx.spawn_in(window, async move |this, cx| {
-            let loaded = read.await.unwrap_or_default();
+            let mut loaded = Vec::new();
+            for (path, read) in reads {
+                let bytes = match read.await {
+                    Ok(r) => r,
+                    Err(e) => Err(std::io::Error::other(e.to_string())),
+                };
+                loaded.push((path, bytes));
+            }
             // Whether a non-text file has a preview depends on the action files.
             Self::actions_loaded(&this, cx).await;
             this.update_in(cx, |this, window, cx| {
@@ -561,7 +568,8 @@ impl Workspace {
             c.enabled
                 && d.extensions.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext))
                 && ((c.internal && crate::psp_hub::builtin_supports(path))
-                    || (!c.command.trim().is_empty() && ide_transport::program_available(&c.command))
+                    // The installed-tools cache when it knows the program, else look on the PATH.
+                    || (!c.command.trim().is_empty() && Features::command_installed(cx, &c.command).unwrap_or_else(|| ide_transport::program_available(&c.command)))
                     || (c.command.trim().is_empty() && (c.port.is_some() || !c.pipe.is_empty())))
         });
         configured || self.psp.read(cx).has_announced()

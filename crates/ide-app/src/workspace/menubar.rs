@@ -102,8 +102,9 @@ impl Workspace {
     fn action_menus(&self, cx: &App) -> (Vec<(String, Vec<ActionDef>)>, Vec<ActionDef>) {
         let mut groups: Vec<(String, Vec<ActionDef>)> = Vec::new();
         let mut loose = Vec::new();
-        let actions = self.current_type(cx).map(|t| t.actions.clone()).unwrap_or_default();
-        for def in actions.into_iter().filter(|a| Features::tool_available(cx, &a.command)) {
+        let Some(file_type) = self.current_type(cx) else { return (groups, loose) };
+        // Only the installed tools' actions are copied.
+        for def in file_type.actions.iter().filter(|a| Features::tool_available(cx, &a.command)).cloned() {
             // An action menu called "Run" joins the built-in Run menu instead of repeating its name.
             match def.menu.clone().filter(|m| !m.trim().is_empty() && !m.trim().eq_ignore_ascii_case("run")) {
                 Some(name) => match groups.iter_mut().find(|(n, _)| *n == name) {
