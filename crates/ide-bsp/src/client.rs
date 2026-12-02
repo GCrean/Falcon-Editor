@@ -245,6 +245,7 @@ fn convert_diagnostic(d: &Value) -> Option<Diagnostic> {
         message,
         source: d.get("source").and_then(Value::as_str).map(str::to_string),
         code: d.get("code").map(|c| c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string())),
+        unnecessary: d.get("tags").and_then(Value::as_array).is_some_and(|t| t.iter().any(|v| v.as_i64() == Some(1))),
     })
 }
 

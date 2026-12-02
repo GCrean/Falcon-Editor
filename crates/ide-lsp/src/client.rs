@@ -57,6 +57,15 @@ pub struct Diagnostic {
     pub message: String,
     pub source: Option<String>,
     pub code: Option<String>,
+    /// Tagged `Unnecessary` (unused or unreachable code): the editor fades it.
+    pub unnecessary: bool,
+}
+
+impl Diagnostic {
+    /// Unnecessary code that is not also an error: shown only as faded text, not as a problem.
+    pub fn is_fade_only(&self) -> bool {
+        self.unnecessary && self.severity != Severity::Error
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -395,6 +404,7 @@ fn convert_diagnostic(d: lsp_types::Diagnostic) -> Diagnostic {
         },
         message: d.message,
         source: d.source,
+        unnecessary: d.tags.is_some_and(|t| t.contains(&lsp_types::DiagnosticTag::UNNECESSARY)),
         code: d.code.map(|c| match c {
             lsp_types::NumberOrString::Number(n) => n.to_string(),
             lsp_types::NumberOrString::String(s) => s,
@@ -471,7 +481,7 @@ impl LspClient {
                 "workspace": {"workspaceFolders": true, "configuration": true, "semanticTokens": {"refreshSupport": true}},
                 "textDocument": {
                     "synchronization": {"didSave": true, "dynamicRegistration": false},
-                    "publishDiagnostics": {"relatedInformation": false},
+                    "publishDiagnostics": {"relatedInformation": false, "tagSupport": {"valueSet": [1]}},
                     "hover": {"contentFormat": ["markdown", "plaintext"]},
                     "definition": {"linkSupport": true},
                     "declaration": {"linkSupport": true},
@@ -1019,7 +1029,7 @@ mod tests {
                         let uri = msg["params"]["textDocument"]["uri"].clone();
                         send(&server, json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{
                             "uri":uri,"diagnostics":[{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":4}},
-                            "severity":2,"message":"watch out","source":"fake","code":"W1"}]}}));
+                            "severity":2,"message":"watch out","source":"fake","code":"W1","tags":[1]}]}}));
                     }
                     ("textDocument/hover", Some(id)) => {
                         if crash_on_hover {
@@ -1077,6 +1087,7 @@ mod tests {
                     let d = &diagnostics[0];
                     assert_eq!((d.start_col, d.end_col, d.severity), (1, 4, Severity::Warning));
                     assert_eq!(d.code.as_deref(), Some("W1"));
+                    assert!(d.unnecessary);
                     break;
                 }
                 _ => continue,

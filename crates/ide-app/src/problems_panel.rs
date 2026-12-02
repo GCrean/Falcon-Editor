@@ -30,7 +30,7 @@ impl ProblemsPanel {
 
     /// (errors, warnings) across all files, for the status bar.
     pub fn counts(hub: &LspHub) -> (usize, usize) {
-        let all = hub.diagnostics.values().flatten();
+        let all = hub.diagnostics.values().flatten().filter(|d| !d.is_fade_only());
         let errors = all.clone().filter(|d| d.severity == Severity::Error).count();
         let warnings = all.filter(|d| d.severity == Severity::Warning).count();
         (errors, warnings)
@@ -46,7 +46,7 @@ impl Render for ProblemsPanel {
         let mut rows: Vec<(PathBuf, ide_lsp::Diagnostic)> = hub
             .diagnostics
             .iter()
-            .flat_map(|(p, ds)| ds.iter().map(move |d| (p.clone(), d.clone())))
+            .flat_map(|(p, ds)| ds.iter().filter(|d| !d.is_fade_only()).map(move |d| (p.clone(), d.clone())))
             .collect();
         rows.sort_by(|a, b| {
             let rank = |s: Severity| match s {

@@ -1091,7 +1091,12 @@ impl EditorView {
         let col = text[..byte].chars().count();
         let chars: Vec<char> = text.chars().collect();
         let utf16 = char_to_utf16_col(&text, col);
-        let covering: Vec<&Diagnostic> = self.diagnostics.iter().filter(|d| diagnostic_covers(d, line as u32, utf16)).collect();
+        let (faded, covering): (Vec<&Diagnostic>, Vec<&Diagnostic>) =
+            self.diagnostics.iter().filter(|d| diagnostic_covers(d, line as u32, utf16)).partition(|d| fades(d));
+        // Nothing pops up over faded code, unless a real problem is reported at the same spot.
+        if !faded.is_empty() && covering.is_empty() {
+            return None;
+        }
         let diagnostic = (!covering.is_empty()).then(|| {
             covering
                 .iter()
@@ -1562,6 +1567,51 @@ fn overlay_spans(base: Option<&[Span]>, over: Vec<Span>) -> Vec<Span> {
     out
 }
 
+/// Opacity of text a server reports as unnecessary.
+const FADED_ALPHA: f32 = 0.5;
+
+/// Whether a diagnostic is shown by fading its text instead of underlining it. Errors keep their underline
+/// (an unused variable can be a compile error), as do empty ranges, which have no text to fade.
+fn fades(d: &Diagnostic) -> bool {
+    d.is_fade_only() && (d.start_line, d.start_col) != (d.end_line, d.end_col)
+}
+
+/// The byte ranges of the tab-expanded line `index` that are to be faded.
+fn faded_ranges(diagnostics: &[Diagnostic], index: usize, text: &str, tab_width: usize) -> Vec<Range<usize>> {
+    let display = |utf16| byte_to_display(text, utf16_to_byte(text, utf16), tab_width);
+    diagnostics
+        .iter()
+        .filter(|d| fades(d) && (d.start_line as usize) <= index && index <= d.end_line as usize)
+        .filter_map(|d| {
+            let start = if d.start_line as usize == index { display(d.start_col) } else { 0 };
+            let end = display(if d.end_line as usize == index { d.end_col } else { u32::MAX });
+            (start < end).then_some(start..end)
+        })
+        .collect()
+}
+
+/// `runs` with the text inside `ranges` made translucent, splitting runs at the range edges.
+fn fade_runs(runs: Vec<TextRun>, ranges: &[Range<usize>]) -> Vec<TextRun> {
+    if ranges.is_empty() {
+        return runs;
+    }
+    let mut out = Vec::with_capacity(runs.len() + ranges.len() * 2);
+    let mut start = 0;
+    for run in runs {
+        let end = start + run.len;
+        while start < end {
+            let next = ranges.iter().flat_map(|r| [r.start, r.end]).filter(|&b| b > start && b < end).min().unwrap_or(end);
+            let mut part = TextRun { len: next - start, ..run.clone() };
+            if ranges.iter().any(|r| r.contains(&start)) {
+                part.color.a *= FADED_ALPHA;
+            }
+            out.push(part);
+            start = next;
+        }
+    }
+    out
+}
+
 /// Build text runs for a tab-expanded line from highlight spans over the raw line text.
 fn runs_for_line(raw: &str, expanded_len: usize, tab_width: usize, spans: Option<&[Span]>, base: &TextRun) -> Vec<TextRun> {
     let Some(spans) = spans else {
@@ -1776,14 +1826,15 @@ impl gpui::Element for EditorElement {
                     }
                     _ => spans[slot].as_deref(),
                 };
-                runs_for_line(&text, expanded.len(), tab_width, line_spans, &base_run)
+                let runs = runs_for_line(&text, expanded.len(), tab_width, line_spans, &base_run);
+                fade_runs(runs, &faded_ranges(&ed.diagnostics, index, &text, tab_width))
             };
             let shaped = text_system.shape_line(display, font_size, &runs, None);
 
             let line_top = text_bounds.top() + line_height * row as f32 - scroll.y;
             let line_left = text_bounds.left() + pad - scroll.x;
 
-            // Diagnostics: underline the affected range of this line.
+            // Diagnostics: underline the affected range of this line (faded ones are marked by their text colour).
             let col_x = |col: usize| {
                 let byte: usize = text.chars().take(col).map(char::len_utf8).sum();
                 shaped.x_for_index(byte_to_display(&text, byte, tab_width).min(expanded.len().max(1)))
@@ -1799,7 +1850,7 @@ impl gpui::Element for EditorElement {
                     find_quads.push((Bounds::new(point(line_left + x0, line_top), size((x1 - x0).max(char_width * 0.5), line_height)), ed.find_current == Some(i)));
                 }
             }
-            for d in ed.diagnostics.iter().filter(|d| (d.start_line as usize) <= index && index <= d.end_line as usize) {
+            for d in ed.diagnostics.iter().filter(|d| !fades(d) && (d.start_line as usize) <= index && index <= d.end_line as usize) {
                 let start_col = if d.start_line as usize == index { utf16_to_char_col(&text, d.start_col) } else { 0 };
                 let end_col = if d.end_line as usize == index { utf16_to_char_col(&text, d.end_col) } else { text.chars().count() };
                 let (x0, x1) = (col_x(start_col), col_x(end_col.max(start_col)));
@@ -2300,6 +2351,38 @@ mod tests {
 
     fn span(range: Range<usize>, c: u8) -> Span {
         Span { range, color: [c, 0, 0], bold: false, italic: false }
+    }
+
+    fn unused(start: (u32, u32), end: (u32, u32), severity: Severity) -> Diagnostic {
+        Diagnostic {
+            start_line: start.0,
+            start_col: start.1,
+            end_line: end.0,
+            end_col: end.1,
+            severity,
+            message: "unused".into(),
+            source: None,
+            code: None,
+            unnecessary: true,
+        }
+    }
+
+    #[test]
+    fn unnecessary_ranges_cover_each_of_their_lines_but_not_errors() {
+        let diags = [unused((1, 2), (3, 1), Severity::Hint), unused((2, 0), (2, 1), Severity::Error)];
+        // The leading tab expands to 4 columns, so UTF-16 column 2 is display byte 5.
+        assert_eq!(faded_ranges(&diags, 1, "\tab", 4), [5..6]);
+        assert_eq!(faded_ranges(&diags, 2, "abc", 4), [0..3]);
+        assert_eq!(faded_ranges(&diags, 3, "abc", 4), [0..1]);
+        assert!(faded_ranges(&diags, 0, "abc", 4).is_empty());
+        assert!(!fades(&unused((0, 1), (0, 1), Severity::Warning)));
+    }
+
+    #[test]
+    fn fading_splits_runs_at_the_range_edges() {
+        let run = |len| TextRun { len, font: gpui::font("x"), color: gpui::white(), background_color: None, underline: None, strikethrough: None };
+        let got: Vec<_> = fade_runs(vec![run(4), run(6)], &[2..7]).iter().map(|r| (r.len, r.color.a)).collect();
+        assert_eq!(got, [(2, 1.0), (2, FADED_ALPHA), (3, FADED_ALPHA), (3, 1.0)]);
     }
 
     #[test]
